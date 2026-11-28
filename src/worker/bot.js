@@ -15,13 +15,17 @@ import {
 import { isUserAdmin, parseAdminIds } from './auth.js';
 import { getLeaderboard, getMemberTicket, performCheckin } from './checkin.js';
 import {
+  MAX_MUSIC_TRACKS,
   clearBoundSupergroupId,
   loadPanelConfig,
+  normalizeMusicSourceUrl,
+  removeMusicTrack,
   resolveSupergroupId,
   safeGetJSON,
   safePutJSON,
   saveBoundSupergroupId,
   savePanelConfig,
+  upsertMusicTrack,
 } from './config.js';
 import {
   clearOwnerUnreachable,
@@ -52,6 +56,8 @@ import {
   formatDisplayName,
   formatSourceLabel,
   getVisitorDetail,
+  invalidateVisitorSummaryCache,
+  markVisitorRead,
   normalizeSourceParam,
   recallAdminVisitorMessage,
   recordVisitorExchange,
@@ -63,6 +69,44 @@ import { TOPIC_MSG_MAP_PREFIX, TOPIC_MSG_MAP_TTL_SECONDS, getStore } from './sto
 
 export { TOPIC_MSG_MAP_PREFIX, TOPIC_MSG_MAP_TTL_SECONDS };
 export const WEBHOOK_UPDATES_REV_KEY = 'webhook:updates_rev';
+
+/**
+ * Single source of truth for Telegram Bot command menus across /setup, config sync, and /bind.
+ * Redundant aliases (/me) and infrequent moderation commands (/reset, /open, /unbind) stay
+ * callable as commands without cluttering the slash-command picker.
+ */
+export function buildBotCommandSets(cfg = {}) {
+  const enableCheckin = Boolean(cfg?.community?.enableCheckin);
+  const privateCommands = [
+    { command: 'start', description: '开始联系主人 / 人机验证' },
+    { command: 'panel', description: '打开个人面板小程序' },
+  ];
+  const groupCommands = [{ command: 'panel', description: '打开个人面板小程序' }];
+  if (enableCheckin) {
+    privateCommands.push({ command: 'checkin', description: '每日签到领积分' });
+    groupCommands.push(
+      { command: 'checkin', description: '群内每日签到领积分' },
+      { command: 'rank', description: '查看群积分排行榜' }
+    );
+  }
+  const adminPrivateCommands = [
+    ...privateCommands,
+    { command: 'set', description: '设动态贴纸徽章（跟贴纸链接或直接发贴纸）' },
+    { command: 'add', description: '添加表情包看图验证题（发贴纸再贴题目）' },
+    { command: 'resetbadge', description: '恢复默认玫瑰票根徽章' },
+    { command: 'cancel', description: '取消当前录入' },
+  ];
+  const supergroupAdminCommands = [
+    { command: 'info', description: '查看当前话题访客资料与媒体统计' },
+    { command: 'del', description: '撤回发给访客的上一条或引用消息' },
+    { command: 'ban', description: '拉黑当前话题访客' },
+    { command: 'unban', description: '解除拉黑' },
+    { command: 'trust', description: '设为永久信任（免验证）' },
+    { command: 'close', description: '结束当前对话' },
+    { command: 'panel', description: '打开个人面板小程序' },
+  ];
+  return { privateCommands, groupCommands, adminPrivateCommands, supergroupAdminCommands };
+}
 export const WEBHOOK_UPDATES_REV = '1';
 export const VISITOR_REACTION_LIMIT_PER_MIN = 10;
 export const PROBATION_NOTIFY_COOLDOWN_SECONDS = 600;
@@ -300,7 +344,7 @@ function serializePendingMessage(msg) {
   };
 }
 
-export function buildVisitorCardText(detail) {
+export function buildVisitorCardText(detail, { linkName = true } = {}) {
   const statusMap = {
     banned: '🚫 已拉黑',
     trusted: '⭐ 永久信任',
@@ -309,9 +353,10 @@ export function buildVisitorCardText(detail) {
     pending: '⏳ 待验证',
   };
   const safeUid = /^\d+$/.test(String(detail.userId || '')) ? String(detail.userId) : '';
-  const displayNameHtml = safeUid
-    ? `<a href="tg://user?id=${safeUid}"><b>${escapeHtml(detail.displayName)}</b></a>`
-    : `<b>${escapeHtml(detail.displayName)}</b>`;
+  const displayNameHtml =
+    linkName && safeUid
+      ? `<a href="tg://user?id=${safeUid}"><b>${escapeHtml(detail.displayName)}</b></a>`
+      : `<b>${escapeHtml(detail.displayName)}</b>`;
   const lines = [
     `👤 <b>访客资料卡</b>`,
     `━━━━━━━━━━━━━━━━`,
@@ -400,13 +445,34 @@ async function sendVisitorCardMessage(env, chatId, threadId, requestOrigin, deta
     }
   }
 
-  return tgCall(env, 'sendMessage', {
-    chat_id: chatId,
-    ...threadPart,
-    text,
-    parse_mode: 'HTML',
-    reply_markup: replyMarkup,
-  });
+  try {
+    return await tgCall(env, 'sendMessage', {
+      chat_id: chatId,
+      ...threadPart,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+  } catch (err) {
+    // Only fall back to plain-name card on Telegram 400 entity/mention/privacy rejections
+    // (never resend on timeout, 429, 5xx, or `thread not found` so we never duplicate cards).
+    const isMentionOrEntityError =
+      Number(err?.code) === 400 &&
+      /can't parse entities|entity|mention|user_privacy|privacy_restricted|user_id_invalid|user not found|peer_id_invalid/i.test(
+        String(err?.message || '')
+      );
+    const fallbackText = isMentionOrEntityError ? buildVisitorCardText(detail, { linkName: false }) : text;
+    if (isMentionOrEntityError && fallbackText !== text) {
+      return tgCall(env, 'sendMessage', {
+        chat_id: chatId,
+        ...threadPart,
+        text: fallbackText,
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      });
+    }
+    throw err;
+  }
 }
 
 function buildVisitorModerationKeyboard(env, requestOrigin, detail, { isGroup = true } = {}) {
@@ -435,12 +501,14 @@ function buildVisitorModerationKeyboard(env, requestOrigin, detail, { isGroup = 
   return { inline_keyboard: [[profileBtn], row2] };
 }
 
-export async function checkRateLimit(env, key, limit = 40, windowSec = 60) {
-  if (!env.TOPIC_MAP) return true;
-  const count = Number((await env.TOPIC_MAP.get(key)) || 0);
-  if (count >= limit) return false;
-  await env.TOPIC_MAP.put(key, String(count + 1), { expirationTtl: windowSec });
-  return true;
+export async function checkRateLimit(env, key, limit = 40, windowSec = 60, nowMs = Date.now()) {
+  if (!env?.DB && !env?.TOPIC_MAP) return true;
+  try {
+    return await getStore(env).checkRateLimit(key, limit, windowSec, nowMs);
+  } catch {
+    // Fail-open on transient D1/KV errors so rate-limit outages never silently drop visitor messages
+    return true;
+  }
 }
 
 async function extractStickersFromMessage(env, msg) {
@@ -537,10 +605,15 @@ async function ensureVisitorTopic(env, requestOrigin, tgUser, preview = '') {
   }
 
   const uid = String(tgUser.id);
-  const existing = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+  const existing = await getStore(env).getVisitor(uid);
 
   if (existing?.thread_id) {
-    await env.TOPIC_MAP.put(`thread:${existing.thread_id}`, uid);
+    // Avoid rewriting `thread:{id}` on every incoming message (saves 1 KV write per visitor PM)
+    const threadKey = `thread:${existing.thread_id}`;
+    const mappedUid = await env.TOPIC_MAP.get(threadKey);
+    if (mappedUid !== uid) {
+      await env.TOPIC_MAP.put(threadKey, uid);
+    }
     return { threadId: existing.thread_id, isNew: false };
   }
 
@@ -553,14 +626,14 @@ async function ensureVisitorTopic(env, requestOrigin, tgUser, preview = '') {
   });
 
   const threadId = created.result.message_thread_id;
-  await upsertVisitorProfile(env, tgUser, {
+  const savedProfile = await upsertVisitorProfile(env, tgUser, {
     threadId,
     closed: false,
     lastPreview: preview,
   });
   await env.TOPIC_MAP.put(`thread:${threadId}`, uid);
 
-  const detail = await getVisitorDetail(env, uid, supergroupId);
+  const detail = await getVisitorDetail(env, uid, supergroupId, savedProfile || undefined);
   if (detail) {
     await sendVisitorCardMessage(env, supergroupId, threadId, requestOrigin, detail);
   }
@@ -614,9 +687,10 @@ async function forwardMessageToTopic(env, requestOrigin, msg, knownPreview = und
     });
   } catch (err) {
     if (/thread not found|topic_deleted|message thread not found/i.test(String(err.message))) {
-      const rec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
+      const store = getStore(env);
+      const rec = (await store.getVisitor(uid)) || { userId: uid };
       delete rec.thread_id;
-      await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
+      await store.putVisitor(uid, rec);
       await env.TOPIC_MAP.delete(`thread:${threadId}`);
       ({ threadId } = await ensureVisitorTopic(env, requestOrigin, user, preview));
       copied = await tgCall(env, 'copyMessage', {
@@ -692,9 +766,17 @@ async function processVisitorMessage(env, requestOrigin, msg, config = null) {
     forwardToTopic: forwardMessageToTopic,
   });
 
-  // 3. Optional general auto-reply with per-visitor KV cooldown (prevents spamming repeated receipts)
-  const autoText = String(pmBot.autoReplyText || '').trim();
-  if (pmBot.autoReplyEnabled && autoText && msg.from?.id) {
+  // 3. Optional auto-reply with per-visitor KV cooldown (prevents spamming repeated receipts)
+  // Temporary scene status auto-reply takes precedence when enabled, leaving permanent Settings auto-reply untouched.
+  const statusAutoText = String(pmBot.statusAutoReplyText || '').trim();
+  const generalAutoText = String(pmBot.autoReplyText || '').trim();
+  const autoText =
+    pmBot.statusAutoReplyEnabled && statusAutoText
+      ? statusAutoText
+      : pmBot.autoReplyEnabled && generalAutoText
+        ? generalAutoText
+        : '';
+  if (autoText && msg.from?.id) {
     const uid = String(msg.from.id);
     const cdKey = `autoreply_cd:${uid}`;
     const inCooldown = env.TOPIC_MAP ? await env.TOPIC_MAP.get(cdKey) : null;
@@ -822,9 +904,10 @@ async function sendPendingReviewNotice(env, requestOrigin, tgUser, preview, reas
       await tgCall(env, 'sendMessage', payload);
     } catch (err) {
       if (/thread not found|topic_deleted|message thread not found/i.test(String(err.message))) {
-        const rec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
+        const store = getStore(env);
+        const rec = (await store.getVisitor(uid)) || { userId: uid };
         delete rec.thread_id;
-        await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
+        await store.putVisitor(uid, rec);
         await env.TOPIC_MAP.delete(`thread:${threadId}`);
         ({ threadId } = await ensureVisitorTopic(env, requestOrigin, tgUser, ''));
         await tgCall(env, 'sendMessage', { ...payload, message_thread_id: threadId });
@@ -914,7 +997,7 @@ export async function reviewPendingVisitor(env, requestOrigin, targetUid, action
   }
 
   const cfg = config || (await loadPanelConfig(env));
-  const rec = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+  const rec = await getStore(env).getVisitor(uid);
   const pending = filterFreshPendingReview(rec?.pendingReview || []);
 
   if (pending.length === 0) {
@@ -1017,6 +1100,7 @@ export async function completeTurnstileVerification(env, requestOrigin, verifyId
   if (prevVerified !== 'trusted') {
     await env.TOPIC_MAP.put(`verified:${state.userId}`, 'turnstile:v1', { expirationTtl: ttlDays * 86400 });
     await startVisitorProbation(env, state.userId, config, { prevVerified });
+    await invalidateVisitorSummaryCache(env).catch(() => {});
   }
   await env.TOPIC_MAP.delete(`needs_verify:${state.userId}`);
   await env.TOPIC_MAP.delete(`chal:${verifyId}`);
@@ -1754,6 +1838,7 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
           incrementMsg: false,
           lastPreview: '[触发蜜罐陷阱 · 已自动拉黑]',
         }).catch(() => {});
+        await invalidateVisitorSummaryCache(env).catch(() => {});
         await tgCall(env, 'answerCallbackQuery', {
           callback_query_id: cq.id,
           text: '🚫 触发防脚本陷阱，已拒绝访问。',
@@ -1880,6 +1965,7 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
         expirationTtl: ttlDays * 86400,
       });
       await startVisitorProbation(env, state.userId, config, { prevVerified });
+      await invalidateVisitorSummaryCache(env).catch(() => {});
     }
     await env.TOPIC_MAP.delete(`needs_verify:${state.userId}`);
     await env.TOPIC_MAP.delete(`chal:${verifyId}`);
@@ -2081,6 +2167,49 @@ async function handleCallbackQuery(env, requestOrigin, cq, config) {
       text: '🎭 已切换为「表情包看图猜题」验证模式！',
       show_alert: true,
     });
+    return;
+  }
+
+  // 5. Admin quick-remove playlist track button: mus:rm:<trackId>
+  if (data.startsWith('mus:rm:')) {
+    const canManageMusic = await isMusicOwner(env, cq.from.id);
+    if (!canManageMusic) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '仅站长本人可执行此操作',
+        show_alert: true,
+      });
+      return;
+    }
+    const trackId = data.slice('mus:rm:'.length).trim().toLowerCase();
+    const removed = await removeMusicTrack(env, trackId);
+    if (!removed) {
+      await tgCall(env, 'answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: '该曲目已不在歌单中',
+      }).catch(() => {});
+      if (cq.message) {
+        await tgCall(env, 'editMessageReplyMarkup', {
+          chat_id: cq.message.chat.id,
+          message_id: cq.message.message_id,
+          reply_markup: { inline_keyboard: [] },
+        }).catch(() => {});
+      }
+      return;
+    }
+    await tgCall(env, 'answerCallbackQuery', {
+      callback_query_id: cq.id,
+      text: '🗑️ 已从面板歌单移出',
+    }).catch(() => {});
+    if (cq.message) {
+      await tgCall(env, 'editMessageText', {
+        chat_id: cq.message.chat.id,
+        message_id: cq.message.message_id,
+        text: `🗑️ <b>已从面板歌单移出</b>：${escapeHtml(removed.title)}`,
+        parse_mode: 'HTML',
+      }).catch(() => {});
+    }
+    return;
   }
 }
 
@@ -2179,31 +2308,15 @@ async function handleBindInboxCommand(env, requestOrigin, msg) {
   await saveBoundSupergroupId(env, chatId);
 
   // Automatically register topic moderation commands in this group & admin commands in binder's private chat
+  const bindCfg = await loadPanelConfig(env).catch(() => ({}));
+  const { supergroupAdminCommands, adminPrivateCommands } = buildBotCommandSets(bindCfg);
   await Promise.all([
     tgCall(env, 'setMyCommands', {
-      commands: [
-        { command: 'info', description: '查看当前话题访客资料与媒体统计' },
-        { command: 'del', description: '撤回发给访客的上一条或引用消息' },
-        { command: 'ban', description: '拉黑当前话题访客' },
-        { command: 'unban', description: '解除拉黑' },
-        { command: 'trust', description: '设为永久信任（免验证）' },
-        { command: 'reset', description: '重置访客验证状态' },
-        { command: 'close', description: '结束当前对话' },
-        { command: 'open', description: '重新开启对话' },
-        { command: 'unbind', description: '解绑当前通知群' },
-        { command: 'panel', description: '打开个人面板小程序' },
-      ],
+      commands: supergroupAdminCommands,
       scope: { type: 'chat_administrators', chat_id: Number(chatId) },
     }).catch(() => {}),
     tgCall(env, 'setMyCommands', {
-      commands: [
-        { command: 'start', description: '打开个人面板与欢迎页' },
-        { command: 'panel', description: '打开个人面板小程序' },
-        { command: 'set', description: '设动态贴纸徽章（跟贴纸链接或直接发贴纸）' },
-        { command: 'add', description: '添加表情包看图验证题（发贴纸再贴题目）' },
-        { command: 'resetbadge', description: '恢复默认玫瑰徽章' },
-        { command: 'cancel', description: '取消当前录入' },
-      ],
+      commands: adminPrivateCommands,
       scope: { type: 'chat', chat_id: Number(uid) },
     }).catch(() => {}),
   ]);
@@ -2282,6 +2395,9 @@ export async function handleMessageReaction(env, reaction) {
         await updateVisitorMessageReaction(env, dmEntry.uid, dmEntry.pmMessageId, 'owner', panelReaction).catch(
           () => {}
         );
+        if (panelReaction) {
+          await markVisitorRead(env, dmEntry.uid).catch(() => {});
+        }
         return;
       }
 
@@ -2355,6 +2471,9 @@ export async function handleMessageReaction(env, reaction) {
         reaction: tgReactionPayload,
       }).catch(() => {});
       await updateVisitorMessageReaction(env, targetUid, targetPmId, 'owner', panelReaction).catch(() => {});
+      if (panelReaction) {
+        await markVisitorRead(env, targetUid).catch(() => {});
+      }
     }
   } catch {
     // Reaction sync is strictly best-effort and must never disrupt webhook handling
@@ -2671,6 +2790,18 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
           return;
         }
       }
+
+      // Zero-command playlist capture: primary owner forwards/sends native audio directly to bot (non-reply, non-command).
+      // Restricting to the primary owner when ADMIN_IDS is configured preserves co-admin DM mode hints.
+      if (
+        msg.audio?.file_id &&
+        !msg.reply_to_message &&
+        !extractCommand(msg.caption || '') &&
+        (await isMusicOwner(env, msg.from.id))
+      ) {
+        await handleAdminAudioCapture(env, requestOrigin, msg);
+        return;
+      }
     }
 
     if (!isAdmin && (await env.TOPIC_MAP.get(`banned:${uid}`)) === '1') {
@@ -2681,6 +2812,34 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
       if (parsed.cmd === 'start') {
         if (inboxMode === 'dm' && uid === getOwnerChatId(env)) {
           await clearOwnerUnreachable(env);
+        }
+        // Deep-link audio playback fallback (`/start song_<id>`) for visitors who haven't started the bot yet.
+        // Delivers the owner's public playlist audio directly without creating a visitor topic or nagging with captcha.
+        const songMatch = String(parsed.args || '')
+          .trim()
+          .match(/^song_([a-z0-9_]{4,24})$/i);
+        if (songMatch) {
+          const playRes = await sendMusicTrackToUser(env, requestOrigin, msg.from.id, songMatch[1], config, {
+            isAdmin,
+            fromStart: true,
+          });
+          if (!playRes.ok) {
+            if (playRes.rateLimited || playRes.banned) return;
+            const rows = [];
+            if (playRes.sourceUrl) {
+              rows.push([{ text: '📢 前往频道原帖收听', url: playRes.sourceUrl }]);
+            }
+            rows.push([buildPanelButton(env, requestOrigin, '✨ 打开个人面板', { isGroup: false })]);
+            await tgCall(env, 'sendMessage', {
+              chat_id: msg.chat.id,
+              text: playRes.notFound
+                ? '🎵 这首歌已从歌单下架或暂未开放，可以打开名片听听其他推荐～'
+                : `⚠️ ${escapeHtml(playRes.error || '音频发送失败，请稍后重试。')}`,
+              parse_mode: 'HTML',
+              reply_markup: { inline_keyboard: rows },
+            }).catch(() => {});
+          }
+          return;
         }
         // Record first-touch source attribution (`src_<channel>`) before verification so
         // visitors who must verify first still retain their referral source.
@@ -2713,7 +2872,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
             return;
           }
 
-          const recForStart = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+          const recForStart = await getStore(env).getVisitor(uid);
           if (config.pmBot.enableCasCheck !== false && !recForStart?.casExempt) {
             const cas = await checkCasBlacklist(env, uid);
             if (cas.isSpammer) {
@@ -2722,6 +2881,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
                 incrementMsg: false,
                 lastPreview: '[命中 CAS 黑名单 · 已自动拦截]',
               }).catch(() => {});
+              await invalidateVisitorSummaryCache(env).catch(() => {});
               await recordBlockedSpam(env, config);
               return;
             }
@@ -2778,7 +2938,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
     const allowed = await checkRateLimit(env, `rl:msg:${uid}`, 40, 60);
     if (!allowed) return;
 
-    const rec = await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, null);
+    const rec = await getStore(env).getVisitor(uid);
     if (rec?.closed) {
       await tgCall(env, 'sendMessage', {
         chat_id: msg.chat.id,
@@ -2824,6 +2984,7 @@ export async function handleTelegramUpdate(update, env, requestOrigin) {
             incrementMsg: false,
             lastPreview: '[命中 CAS 黑名单 · 已自动拦截]',
           }).catch(() => {});
+          await invalidateVisitorSummaryCache(env).catch(() => {});
           await recordBlockedSpam(env, config);
           return;
         }
@@ -3007,22 +3168,9 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
     }));
   }
 
-  // 3. Sync private & group command menus
-  const privateCommands = [
-    { command: 'start', description: '开始联系主人 / 人机验证' },
-    { command: 'panel', description: '打开个人面板小程序' },
-  ];
-  const groupCommands = [
-    { command: 'panel', description: '打开个人面板小程序' },
-    { command: 'me', description: '查看我的个人票根' },
-  ];
-  if (cfg.community?.enableCheckin) {
-    privateCommands.push({ command: 'checkin', description: '每日签到领积分' });
-    groupCommands.push(
-      { command: 'checkin', description: '群内每日签到领积分' },
-      { command: 'rank', description: '查看群积分排行榜' }
-    );
-  }
+  // 3. Sync private & group command menus (shared source of truth with /bind)
+  const { privateCommands, groupCommands, adminPrivateCommands, supergroupAdminCommands } =
+    buildBotCommandSets(cfg);
 
   results.privateCommands = await tgCall(env, 'setMyCommands', {
     commands: privateCommands,
@@ -3032,14 +3180,6 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
     commands: groupCommands,
     scope: { type: 'all_group_chats' },
   }).catch((e) => ({ error: e.message }));
-
-  const adminPrivateCommands = [
-    ...privateCommands,
-    { command: 'set', description: '设动态贴纸徽章（跟贴纸链接或直接发贴纸）' },
-    { command: 'add', description: '添加表情包看图验证题（发贴纸再贴题目）' },
-    { command: 'resetbadge', description: '恢复默认玫瑰票根徽章' },
-    { command: 'cancel', description: '取消当前录入' },
-  ];
 
   const adminIdSet = parseAdminIds(env);
   const supergroupId = await resolveSupergroupId(env);
@@ -3053,18 +3193,7 @@ export async function syncTelegramBotSurface(env, requestOrigin, config = null, 
       // Ignore
     }
     results.supergroupAdminCommands = await tgCall(env, 'setMyCommands', {
-      commands: [
-        { command: 'info', description: '查看当前话题访客资料与媒体统计' },
-        { command: 'del', description: '撤回发给访客的上一条或引用消息' },
-        { command: 'ban', description: '拉黑当前话题访客' },
-        { command: 'unban', description: '解除拉黑' },
-        { command: 'trust', description: '设为永久信任（免验证）' },
-        { command: 'reset', description: '重置访客验证状态' },
-        { command: 'close', description: '结束当前对话' },
-        { command: 'open', description: '重新开启对话' },
-        { command: 'unbind', description: '解绑当前通知群' },
-        { command: 'panel', description: '打开个人面板小程序' },
-      ],
+      commands: supergroupAdminCommands,
       scope: { type: 'chat_administrators', chat_id: Number(supergroupId) },
     }).catch((e) => ({ error: e.message }));
   }
@@ -3139,7 +3268,7 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
   // don't depend on delivering to the visitor, so they run while that Telegram call is in flight.
   const prefetch = (async () => {
     const [storedRec, groupId] = await Promise.all([
-      safeGetJSON(env.TOPIC_MAP, `user:${uid}`, { userId: uid }),
+      getStore(env).getVisitor(uid),
       resolveSupergroupId(env),
     ]);
     const visitorRec = storedRec || { userId: uid };
@@ -3177,7 +3306,7 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
   const { rec, supergroupId, quoted } = await prefetch;
   if (rec.closed) {
     rec.closed = false;
-    await safePutJSON(env.TOPIC_MAP, `user:${uid}`, rec);
+    await getStore(env).putVisitor(uid, rec);
   }
 
   const pmMessageId = sentPm?.message_id || null;
@@ -3253,9 +3382,10 @@ export async function sendAdminDirectVisitorReply(env, requestOrigin, targetUid,
         topicMsgId = mirrored?.result?.message_id || null;
       } catch (topicErr) {
         if (/thread not found|topic_deleted|message thread not found/i.test(String(topicErr.message))) {
-          const latestRec = (await safeGetJSON(env.TOPIC_MAP, `user:${uid}`, {})) || {};
+          const store = getStore(env);
+          const latestRec = (await store.getVisitor(uid)) || { userId: uid };
           delete latestRec.thread_id;
-          await safePutJSON(env.TOPIC_MAP, `user:${uid}`, latestRec);
+          await store.putVisitor(uid, latestRec);
           await env.TOPIC_MAP.delete(`thread:${threadId}`);
           ({ threadId } = await ensureVisitorTopic(env, requestOrigin, topicUser, preview));
           const mirroredRetry = await mirrorOnce(threadId);
@@ -3297,4 +3427,222 @@ function sniffSupportedImage(b) {
     b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
     b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50;
   return isJpeg || isPng || isGif || isWebp;
+}
+
+export function formatTrackDuration(seconds = 0) {
+  const total = Math.round(Number(seconds) || 0);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+export function extractMusicTrackFromMessage(msg) {
+  const audio = msg?.audio;
+  if (!audio || typeof audio !== 'object' || !audio.file_id) return null;
+  const fileId = String(audio.file_id || '').trim().slice(0, 256);
+  if (!fileId) return null;
+  const fileUniqueId = String(audio.file_unique_id || '').trim().slice(0, 128);
+  const rawTitle = String(audio.title || '').trim();
+  const rawFileName = String(audio.file_name || '')
+    .trim()
+    .replace(/\.(mp3|flac|m4a|ogg|oga|opus|wav|aac|wma|alac|aiff)$/i, '')
+    .trim();
+  const title = (rawTitle || rawFileName || '未命名音频').slice(0, 80);
+  const performer = String(audio.performer || '').trim().slice(0, 60);
+  const rawDur = Number(audio.duration);
+  const duration = Number.isFinite(rawDur) && rawDur > 0 ? Math.min(Math.round(rawDur), 86400) : 0;
+
+  let sourceUrl = '';
+  let sourceTitle = '';
+  if (msg.forward_origin?.type === 'channel') {
+    const uname = String(msg.forward_origin.chat?.username || '').trim();
+    const msgId = Number(msg.forward_origin.message_id);
+    const candidate = uname && Number.isSafeInteger(msgId) && msgId > 0 ? `https://t.me/${uname}/${msgId}` : '';
+    sourceUrl = normalizeMusicSourceUrl(candidate);
+    if (sourceUrl) {
+      sourceTitle = String(msg.forward_origin.chat?.title || '').trim().slice(0, 60);
+    }
+  } else if (msg.forward_from_chat?.type === 'channel') {
+    const uname = String(msg.forward_from_chat.username || '').trim();
+    const msgId = Number(msg.forward_from_message_id);
+    const candidate = uname && Number.isSafeInteger(msgId) && msgId > 0 ? `https://t.me/${uname}/${msgId}` : '';
+    sourceUrl = normalizeMusicSourceUrl(candidate);
+    if (sourceUrl) {
+      sourceTitle = String(msg.forward_from_chat.title || '').trim().slice(0, 60);
+    }
+  }
+
+  return {
+    fileId,
+    fileUniqueId,
+    title,
+    performer,
+    duration,
+    sourceUrl,
+    sourceTitle,
+  };
+}
+
+async function isMusicOwner(env, userId) {
+  const ownerId = getOwnerChatId(env);
+  if (ownerId) return String(userId) === ownerId;
+  return isUserAdmin(env, userId, tgCall);
+}
+
+async function handleAdminAudioCapture(env, requestOrigin, msg) {
+  const extracted = extractMusicTrackFromMessage(msg);
+  if (!extracted) return;
+
+  const { track, updatedExisting, total, trimmed, enabled } = await upsertMusicTrack(
+    env,
+    extracted,
+    () => randomId(8)
+  );
+
+  const durStr = formatTrackDuration(track.duration);
+  const metaLine = [
+    `<b>${escapeHtml(track.title)}</b>`,
+    track.performer ? escapeHtml(track.performer) : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const lines = [
+    updatedExisting
+      ? `🎵 <b>已置顶更新面板歌单</b>（共 ${total} 首）`
+      : `🎵 <b>已加入面板歌单</b>（共 ${total} 首）`,
+    `${metaLine}${durStr ? ` <code>${durStr}</code>` : ''}`,
+  ];
+  if (track.sourceUrl) {
+    lines.push(
+      `📢 原帖：<a href="${escapeHtml(track.sourceUrl)}">${escapeHtml(track.sourceTitle || '查看频道原帖')}</a>`
+    );
+  }
+  if (trimmed) {
+    lines.push(`<i>歌单已满 ${MAX_MUSIC_TRACKS} 首，最早收录的 1 首已自动移出。</i>`);
+  }
+  if (enabled === false) {
+    lines.push(`<i>提示：当前面板歌单展示处于关闭状态，可在设置中重新开启。</i>`);
+  }
+
+  await tgCall(env, 'sendMessage', {
+    chat_id: msg.chat.id,
+    reply_to_message_id: msg.message_id,
+    text: lines.join('\n'),
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🗑️ 移出歌单', callback_data: `mus:rm:${track.id}` },
+          buildPanelButton(env, requestOrigin, '✨ 查看名片', { isGroup: false }),
+        ],
+      ],
+    },
+  }).catch(() => {});
+}
+
+export async function sendMusicTrackToUser(
+  env,
+  requestOrigin,
+  targetUserId,
+  rawTrackId,
+  config = null,
+  options = {}
+) {
+  const { isAdmin = false, fromStart = false } = options;
+  const uid = String(targetUserId || '').trim();
+  const trackId = String(rawTrackId || '').trim().toLowerCase();
+  if (!/^[a-z0-9_]{4,24}$/.test(trackId)) {
+    return { ok: false, status: 400, notFound: true, error: '无效的曲目 ID' };
+  }
+
+  if (!isAdmin && /^\d+$/.test(uid) && env.TOPIC_MAP && (await env.TOPIC_MAP.get(`banned:${uid}`)) === '1') {
+    return { ok: false, status: 403, banned: true, error: '无法发送音频' };
+  }
+
+  const cfg = config || (await loadPanelConfig(env));
+  const music = cfg.music || { enabled: true, tracks: [] };
+  if (music.enabled === false && !isAdmin) {
+    return { ok: false, status: 404, notFound: true, error: '歌单暂未开放' };
+  }
+  const track = (music.tracks || []).find((t) => String(t.id || '').toLowerCase() === trackId);
+  if (!track || !track.fileId) {
+    return { ok: false, status: 404, notFound: true, error: '这首歌已从歌单下架啦' };
+  }
+
+  if (!env.BOT_TOKEN || !/^\d+$/.test(uid)) {
+    const botUsername = await resolveBotUsername(env, cfg);
+    return {
+      ok: true,
+      delivered: false,
+      needsDeepLink: true,
+      deepLink: botUsername ? `https://t.me/${botUsername}?start=song_${track.id}` : '',
+      sourceUrl: track.sourceUrl || '',
+    };
+  }
+
+  if (!(await checkRateLimit(env, `rl:music:${uid}`, 6, 60))) {
+    return { ok: false, status: 429, rateLimited: true, error: '点歌太快啦，请稍后再试' };
+  }
+
+  const captionLines = [
+    `🎵 <b>${escapeHtml(track.title)}</b>${track.performer ? ` — ${escapeHtml(track.performer)}` : ''}`,
+  ];
+  if (track.sourceUrl) {
+    captionLines.push(`📢 来源：${escapeHtml(track.sourceTitle || '公开频道')}`);
+  }
+
+  const inlineRows = [];
+  if (track.sourceUrl) {
+    inlineRows.push([{ text: '📢 查看频道原帖', url: track.sourceUrl }]);
+  }
+  if (fromStart) {
+    inlineRows.push([buildPanelButton(env, requestOrigin, '✨ 打开个人面板', { isGroup: false })]);
+  }
+
+  try {
+    await tgCall(env, 'sendAudio', {
+      chat_id: Number(uid),
+      audio: track.fileId,
+      caption: captionLines.join('\n'),
+      parse_mode: 'HTML',
+      ...(inlineRows.length > 0 ? { reply_markup: { inline_keyboard: inlineRows } } : {}),
+    });
+    return {
+      ok: true,
+      delivered: true,
+      track: {
+        id: track.id,
+        title: track.title,
+        performer: track.performer,
+        sourceUrl: track.sourceUrl,
+      },
+    };
+  } catch (err) {
+    if (
+      Number(err?.code) === 403 ||
+      /bot can't initiate|chat not found|forbidden|blocked by the user/i.test(String(err?.message))
+    ) {
+      const botUsername = await resolveBotUsername(env, cfg);
+      return {
+        ok: true,
+        delivered: false,
+        needsDeepLink: true,
+        deepLink: botUsername ? `https://t.me/${botUsername}?start=song_${track.id}` : '',
+        sourceUrl: track.sourceUrl || '',
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      sendFailed: true,
+      sourceUrl: track.sourceUrl || '',
+      error: track.sourceUrl
+        ? '音频直发失败，可直接前往频道原帖收听'
+        : '音频发送失败，可稍后重试或提醒站长重新转发该曲目',
+    };
+  }
 }

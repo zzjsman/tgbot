@@ -32,11 +32,15 @@ import {
   VISITOR_REACTION_LIMIT_PER_MIN,
   WEBHOOK_UPDATES_REV,
   WEBHOOK_UPDATES_REV_KEY,
+  buildBotCommandSets,
   buildVisitorCardCaption,
   buildVisitorCardText,
+  checkRateLimit,
   completeTurnstileVerification,
   ensureWebhookReactionSubscription,
+  extractMusicTrackFromMessage,
   formatSafeReviewPreviewHtml,
+  formatTrackDuration,
   generateInlineChallenge,
   generateStickerChallenge,
   handleTelegramUpdate,
@@ -44,15 +48,28 @@ import {
   matchKeywordReply,
   parseStickerQuizInput,
   reviewPendingVisitor,
+  sendMusicTrackToUser,
   startVisitorProbation,
   syncTelegramBotSurface,
 } from '../src/worker/bot.js';
 import { getLeaderboard, getMemberTicket, performCheckin, resolveLevel } from '../src/worker/checkin.js';
 import {
+  CHAT_RETENTION_DAYS_OPTIONS,
   DEFAULT_CONFIG,
+  DEFAULT_DOCK_STYLE,
+  DEFAULT_MUSIC,
   DEFAULT_NAV_ORDER,
+  DEFAULT_THEME_PRESET,
+  DOCK_STYLE_IDS,
+  MAX_MUSIC_TRACKS,
+  THEME_PRESET_IDS,
   loadPanelConfig,
+  normalizeChatRetentionDays,
+  normalizeDockStyle,
+  normalizeMusic,
+  normalizeMusicSourceUrl,
   normalizeNavOrder,
+  normalizeThemePreset,
   resolveSupergroupId,
   sanitizeAdminConfig,
   sanitizePublicConfig,
@@ -65,6 +82,7 @@ import {
   getOwnerChatId,
   lookupDmMessageMap,
   resolveInboxMode,
+  saveDmMessageMap,
 } from '../src/worker/inbox.js';
 import worker, { WEBHOOK_ALLOWED_UPDATES } from '../src/worker/index.js';
 import { apiRequest } from '../web/src/lib/api.js';
@@ -88,11 +106,20 @@ import {
 } from '../src/worker/visitStats.js';
 import { BRAND_NAME, BRAND_SIGNATURE } from '../web/src/lib/brand.js';
 import {
+  appendNewerHistory,
+  buildHistoryUrl,
+  buildSearchUrl,
+  mergeLatestHistoryTail,
+  prependOlderHistory,
+  splitHighlightSegments,
+} from '../web/src/lib/chatHistory.js';
+import {
   ALL_KEYWORD_PRESETS,
   BLOCKED_KEYWORD_MAX_LENGTH,
   KEYWORD_PRESET_GROUPS,
   addBlockedKeywordGroup,
   hasBlockedKeyword,
+  removeBlockedKeywordGroup,
   toggleBlockedKeyword,
 } from '../web/src/lib/keywordPresets.js';
 import pkg from '../package.json' with { type: 'json' };
@@ -115,19 +142,30 @@ import {
   recallAdminVisitorMessage,
   recordVisitorExchange,
   rememberPendingSource,
+  searchVisitorMessages,
   updateVisitorMessageReaction,
   upsertVisitorProfile,
 } from '../src/worker/visitors.js';
+import {
+  getDockStyleMeta,
+  getThemeChromeBg,
+  getThemePresetMeta,
+} from '../web/src/lib/themes.js';
 import {
   buildSourceLink as buildClientSourceLink,
   normalizeSourceParam as normalizeClientSourceParam,
 } from '../web/src/lib/telegram.js';
 import {
+  MAX_SEARCH_QUERY_LEN,
+  RETENTION_DELETE_BATCH_SIZE,
   SCHEMA_VERSION,
   cleanupExpiredMaps,
   ensureSchema,
+  ensureVisitorsBackfilled,
+  escapeLikePattern,
   getStorageStatus,
   getStore,
+  isVisitorsBackfilled,
   migrateVisitor,
   migrateVisitorsBatch,
   shouldRunDailyCleanup,
@@ -352,6 +390,9 @@ describe('Visitor profiles & moderation (telegram_private_chatbot KV compatibili
     const ov2 = await getVisitorOverview(env);
     expect(ov2.cached).toBe(true);
     expect(ov2.stats.total).toBe(2);
+    if (storageMode === 'd1') {
+      expect(await kv.get('cache:visitor_summary')).toBeNull();
+    }
 
     await applyVisitorAction(env, '88802', 'ban');
     const ov3 = await getVisitorOverview(env);
@@ -3178,7 +3219,9 @@ describe('Mini App in-panel visitor chat log, direct text/photo reply & recall',
     if (storageMode === 'kv') {
       expect(getSpy).toHaveBeenCalledWith('history:95959', expect.objectContaining({ cacheTtl: HISTORY_CACHE_TTL_SECONDS, type: 'json' }));
     } else {
-      expect(getSpy).toHaveBeenCalledTimes(1);
+      // Lazy first-read migration inspects legacy KV `history:95959` (+ `user:95959` before backfill), then 0 KV reads after
+      expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(getSpy.mock.calls.length).toBeLessThanOrEqual(2);
       getSpy.mockClear();
       await getVisitorHistory(env, '95959');
       expect(getSpy).not.toHaveBeenCalled();
@@ -3417,7 +3460,7 @@ describe('Bot DM direct push inbox (dm-inbox)', () => {
   it('delivers owner quote-replies to visitor, records admin exchange, and chains replies to own reply', async () => {
     const kv = createMemoryKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123:DM_REPLY', ADMIN_IDS: '10001' });
-    await kv.put(`${DM_MAP_PREFIX}502`, '20001');
+    await saveDmMessageMap(env, 502, '20001');
     await upsertVisitorProfile(env, { id: 20001, first_name: 'Alice' }, { incrementMsg: false });
 
     const { calls, fetchMock } = createMockTg({ nextMsgStart: 800 });
@@ -3533,9 +3576,9 @@ describe('Bot DM direct push inbox (dm-inbox)', () => {
     const kv = createMemoryKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123:DM_CMD', ADMIN_IDS: '10001' });
     await upsertVisitorProfile(env, { id: 20001, first_name: 'Alice', username: 'alice_tg' }, { incrementMsg: false });
-    await kv.put(`${DM_MAP_PREFIX}502`, '20001'); // pushed visitor msg
-    await kv.put(`${DM_MAP_PREFIX}601`, '20001'); // owner reply #1
-    await kv.put(`${DM_MAP_PREFIX}602`, '20001'); // owner reply #2
+    await saveDmMessageMap(env, 502, '20001'); // pushed visitor msg
+    await saveDmMessageMap(env, 601, '20001'); // owner reply #1
+    await saveDmMessageMap(env, 602, '20001'); // owner reply #2
     await recordVisitorExchange(
       env,
       '20001',
@@ -4050,7 +4093,7 @@ describe('Bot DM direct push inbox (dm-inbox)', () => {
   it('does not forward an unknown command to the visitor when the owner quotes a push', async () => {
     const kv = createMemoryKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123:DM_UNKNOWN_CMD', ADMIN_IDS: '10001' });
-    await kv.put(`${DM_MAP_PREFIX}42`, '20001');
+    await saveDmMessageMap(env, 42, '20001');
 
     const { calls, fetchMock } = createMockTg();
     await withFetch(fetchMock, async () => {
@@ -5210,19 +5253,22 @@ describe('Monthly unique visitor counter (v1.8)', () => {
 
     const putSpy = vi.spyOn(kv, 'put');
 
-    // Open #1 -> writes visit:seen:* and visit:count:* (2 writes)
+    // Open #1 -> KV mode writes visit:seen:* and visit:count:* (2 writes); D1 mode writes visit_seen (0 KV writes)
     const r1 = await worker.fetch(
       new Request('https://panel.test/api/bootstrap', { headers: { 'X-Telegram-Init-Data': visitorInit } }),
       env
     );
     expect(r1.status).toBe(200);
-    expect(putSpy).toHaveBeenCalledTimes(2);
-
-    // Verify TTLs on both KV keys
-    const seenCall = putSpy.mock.calls.find(([k]) => k.startsWith('visit:seen:'));
-    const countCall = putSpy.mock.calls.find(([k]) => k.startsWith('visit:count:'));
-    expect(seenCall?.[2]).toEqual({ expirationTtl: VISIT_SEEN_TTL_SECONDS });
-    expect(countCall?.[2]).toEqual({ expirationTtl: VISIT_COUNT_TTL_SECONDS });
+    if (storageMode === 'kv') {
+      expect(putSpy).toHaveBeenCalledTimes(2);
+      // Verify TTLs on both KV keys
+      const seenCall = putSpy.mock.calls.find(([k]) => k.startsWith('visit:seen:'));
+      const countCall = putSpy.mock.calls.find(([k]) => k.startsWith('visit:count:'));
+      expect(seenCall?.[2]).toEqual({ expirationTtl: VISIT_SEEN_TTL_SECONDS });
+      expect(countCall?.[2]).toEqual({ expirationTtl: VISIT_COUNT_TTL_SECONDS });
+    } else {
+      expect(putSpy).not.toHaveBeenCalled();
+    }
 
     // Opens #2 & #3 -> ZERO KV writes
     putSpy.mockClear();
@@ -5340,7 +5386,7 @@ describe('Monthly unique visitor counter (v1.8)', () => {
     const cfgDefault = await loadPanelConfig(env);
     expect(cfgDefault.profile.showVisitCounter).toBe(false);
 
-    // Seed this month + last month totals
+    // Seed this month + last month totals in KV (verifies KV mode AND D1 mid-month upgrade continuity!)
     const { thisMonthKey, lastMonthKey } = getMonthKeys(new Date(), cfgDefault.community.timezoneOffsetHours);
     await kv.put(`visit:count:${thisMonthKey}`, JSON.stringify({ n: 42 }));
     await kv.put(`visit:count:${lastMonthKey}`, JSON.stringify({ n: 31 }));
@@ -5965,8 +6011,8 @@ describe('Bidirectional Telegram reaction sync & panel display (v1.9)', () => {
   it('Direction B (DM mode): syncs owner reactions on visitor copy, skips legacy plain-uid dmmap without error', async () => {
     const kv = createMemoryKV();
     const env = makeEnv({ TOPIC_MAP: kv, BOT_TOKEN: '123456:DIR_B_DM', ADMIN_IDS: '10001' });
-    await kv.put(`${DM_MAP_PREFIX}501`, '30020'); // legacy plain uid (or header card)
-    await kv.put(`${DM_MAP_PREFIX}502`, JSON.stringify({ u: '30020', p: 77 }));
+    await saveDmMessageMap(env, 501, '30020'); // legacy plain uid / header card (pm_message_id = null)
+    await saveDmMessageMap(env, 502, '30020', 77);
     await kv.put(
       'history:30020',
       JSON.stringify({
@@ -7054,6 +7100,22 @@ describe('Blocked keyword presets & normalization matching (v1.10)', () => {
       expect(hasBlockedKeyword(grouped.value, kw)).toBe(true);
     }
 
+    // Whole group remove removes only that group's words while preserving custom entries & other groups
+    const withSecondGroup = addBlockedKeywordGroup(grouped.value, ['刷单', 'CRYPTO SIGNAL']);
+    const removedGroup = removeBlockedKeywordGroup(withSecondGroup.value, cryptoGroup);
+    expect(removedGroup.removedCount).toBe(cryptoGroup.length);
+    for (const kw of cryptoGroup) {
+      expect(hasBlockedKeyword(removedGroup.value, kw)).toBe(false);
+    }
+    expect(hasBlockedKeyword(removedGroup.value, '自定义词A')).toBe(true);
+    expect(hasBlockedKeyword(removedGroup.value, '刷单')).toBe(true);
+    expect(hasBlockedKeyword(removedGroup.value, 'crypto signal')).toBe(true);
+
+    // Removing English preset group matches case-insensitively
+    const enRemoved = removeBlockedKeywordGroup(removedGroup.value, ['crypto signal', 'forex signal']);
+    expect(enRemoved.removedCount).toBe(1);
+    expect(enRemoved.value).toBe('自定义词A, 刷单');
+
     // Respects 2000-char limit
     const nearCap = 'a'.repeat(BLOCKED_KEYWORD_MAX_LENGTH - 2);
     const blockedAdd = toggleBlockedKeyword(nearCap, '稳赚不赔');
@@ -7453,7 +7515,7 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
     expect(db._stats.batches).toBe(1);
 
     const versionVal = await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first('value');
-    expect(versionVal).toBe('1');
+    expect(versionVal).toBe(String(SCHEMA_VERSION));
 
     const tablesRes = await db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
@@ -7464,7 +7526,11 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
       'messages',
       'meta',
       'migrated_visitors',
+      'music_tracks',
+      'rate_limits',
       'topic_map',
+      'visit_seen',
+      'visitors',
     ]);
 
     // Second call on the same DB binding uses the per-isolate Promise cache (0 extra batches)
@@ -7487,7 +7553,9 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
     const hist = await getStore(env).getHistory('88001');
     expect(hist.messages).toHaveLength(1);
     expect(hist.messages[0].text).toBe('hello d1');
-    expect(await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first('value')).toBe('1');
+    expect(await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first('value')).toBe(
+      String(SCHEMA_VERSION)
+    );
   });
 
   it('retains >60 messages in D1 without writing history:* to KV while returning newest 60 by default', async () => {
@@ -7525,28 +7593,43 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
     expect(fullHist.messages[74].text).toBe('msg #75');
   });
 
-  it('falls back to KV for legacy tmsg:* and dmmap:* entries on D1 miss and returns null when absent in both', async () => {
+  it('time-gates KV fallback for legacy tmsg:* (30d) and dmmap:* (7d) using meta.d1_since, then stops with 0 KV reads', async () => {
     const kv = createMemoryKV();
     const db = createD1Shim();
     const env = { TOPIC_MAP: kv, DB: db };
     const store = getStore(env);
+    await ensureSchema(env);
 
-    // Seed pre-upgrade mappings in KV only
+    const d1Since = Number(await db.prepare(`SELECT value FROM meta WHERE key = 'd1_since'`).first('value'));
+    expect(d1Since).toBeGreaterThan(0);
+
+    // Pre-upgrade KV keys exist
     await kv.put(`${TOPIC_MSG_MAP_PREFIX}901`, JSON.stringify({ g: '-100555', u: '70001', p: 42 }));
     await kv.put(`${DM_MAP_PREFIX}801`, JSON.stringify({ u: '70002', p: 55 }));
     await kv.put(`${DM_MAP_PREFIX}802`, '70003');
 
-    // D1 miss -> KV fallback succeeds
-    expect(await store.getTopicMap('-100555', 901)).toEqual({ uid: '70001', pmMessageId: 42 });
-    // Group mismatch on KV fallback still rejected
-    expect(await store.getTopicMap('-100999', 901)).toBeNull();
+    // Within 7d/30d of d1_since -> fallback succeeds so straight v1.11 -> v2.2 upgrades never lose recent replies/reactions
+    expect(await store.getTopicMap('-100555', 901, d1Since + 1000)).toEqual({ uid: '70001', pmMessageId: 42 });
+    expect(await store.getTopicMap('-100999', 901, d1Since + 1000)).toBeNull();
+    expect(await store.getDmMap(801, d1Since + 1000)).toEqual({ uid: '70002', pmMessageId: 55 });
+    expect(await store.getDmMap(802, d1Since + 1000)).toEqual({ uid: '70003', pmMessageId: null });
 
-    expect(await store.getDmMap(801)).toEqual({ uid: '70002', pmMessageId: 55 });
-    expect(await store.getDmMap(802)).toEqual({ uid: '70003', pmMessageId: null });
+    // Past 7d -> dm_map stops reading KV; past 30d -> topic_map stops reading KV (0 KV reads on miss)
+    const kvGetSpy = vi.spyOn(kv, 'get');
+    const after7d = d1Since + 7 * 86400 * 1000 + 1;
+    const after30d = d1Since + 30 * 86400 * 1000 + 1;
+    expect(await store.getDmMap(801, after7d)).toBeNull();
+    expect(await store.getTopicMap('-100555', 901, after30d)).toBeNull();
+    expect(kvGetSpy).not.toHaveBeenCalled();
 
-    // Neither D1 nor KV has entry -> returns null cleanly
-    expect(await store.getTopicMap('-100555', 9999)).toBeNull();
-    expect(await store.getDmMap(9999)).toBeNull();
+    // Direct D1 hits always work with 0 KV reads & 0 KV writes
+    const kvPutSpy = vi.spyOn(kv, 'put');
+    await store.putTopicMap('-100555', 905, '70005', 45);
+    await store.putDmMap(805, '70006', 66);
+    expect(await store.getTopicMap('-100555', 905)).toEqual({ uid: '70005', pmMessageId: 45 });
+    expect(await store.getDmMap(805)).toEqual({ uid: '70006', pmMessageId: 66 });
+    expect(kvPutSpy).not.toHaveBeenCalled();
+    expect(kvGetSpy).not.toHaveBeenCalled();
   });
 
   it('purges only expired topic_map (>30d) and dm_map (>7d) rows once daily on scheduled cron even with probe alerts off', async () => {
@@ -8233,4 +8316,2414 @@ describe('Cloudflare D1 storage layer, schema idempotency, map fallback & daily 
     expect(tightBatch.batchMigrated).toBe(1);
     expect(tightBatch.finished).toBe(false);
   });
+});
+
+describe('Cloudflare D1 Stage 2 store: cursor pagination, around jump, LIKE search & batched retention cleanup (v2.1)', () => {
+  it('paginates full D1 history with (created_at, rowid) cursors across same-ms ties, supports after & around with graceful fallback', async () => {
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = { TOPIC_MAP: kv, DB: db };
+    const store = getStore(env);
+    const uid = '92101';
+
+    // Seed 25 messages including 5 messages sharing the exact same millisecond timestamp (T_TIE)
+    const baseMs = 1710000000000;
+    const tieMs = baseMs + 10_000;
+    const seededIds = [];
+    for (let i = 1; i <= 25; i += 1) {
+      const ts = i >= 10 && i <= 14 ? tieMs : baseMs + i * 1000;
+      const res = await store.appendExchange(uid, {
+        sender: i % 2 === 0 ? 'admin' : 'visitor',
+        nowMs: ts,
+        nowIso: new Date(ts).toISOString(),
+        text: `msg-${String(i).padStart(2, '0')}`,
+        pmMessageId: i,
+      });
+      seededIds.push(res.message.id);
+    }
+
+    // Walk backwards from newest to oldest in pages of 6 — must visit all 25 with zero skips or duplicates
+    const collected = [];
+    let cursor = null;
+    for (let page = 0; page < 10; page += 1) {
+      const res = await store.getHistory(
+        uid,
+        cursor
+          ? { limit: 6, before: cursor.ts, beforeId: cursor.id, messagesOnly: true }
+          : { limit: 6 }
+      );
+      collected.unshift(...res.messages);
+      if (page > 0) {
+        expect(res.photos).toEqual([]);
+        expect(res.links).toEqual([]);
+      }
+      if (!res.hasMore) break;
+      expect(res.oldestCursor).toBeTruthy();
+      expect(Number.isSafeInteger(res.oldestCursor.ts)).toBe(true);
+      expect(Number.isSafeInteger(res.oldestCursor.id)).toBe(true);
+      cursor = res.oldestCursor;
+    }
+
+    expect(collected.map((m) => m.text)).toEqual(
+      Array.from({ length: 25 }, (_, i) => `msg-${String(i + 1).padStart(2, '0')}`)
+    );
+
+    // Jump directly to `msg-12` (in the middle of the same-ms tie!) with limit = 7 -> 3 older + target + 3 newer
+    const targetId = seededIds[11]; // msg-12
+    const aroundRes = await store.getHistory(uid, { around: targetId, limit: 7 });
+    expect(aroundRes.aroundFound).toBe(true);
+    expect(aroundRes.hasMore).toBe(true);
+    expect(aroundRes.hasNewer).toBe(true);
+    expect(aroundRes.messages.map((m) => m.text)).toEqual([
+      'msg-09',
+      'msg-10',
+      'msg-11',
+      'msg-12',
+      'msg-13',
+      'msg-14',
+      'msg-15',
+    ]);
+
+    // Walk forward from `aroundRes.newestCursor` using `after` + `afterId` -> msg-16..msg-25
+    const afterPage1 = await store.getHistory(uid, {
+      limit: 6,
+      after: aroundRes.newestCursor.ts,
+      afterId: aroundRes.newestCursor.id,
+      messagesOnly: true,
+    });
+    expect(afterPage1.hasNewer).toBe(true);
+    expect(afterPage1.messages.map((m) => m.text)).toEqual([
+      'msg-16',
+      'msg-17',
+      'msg-18',
+      'msg-19',
+      'msg-20',
+      'msg-21',
+    ]);
+    const afterPage2 = await store.getHistory(uid, {
+      limit: 6,
+      after: afterPage1.newestCursor.ts,
+      afterId: afterPage1.newestCursor.id,
+      messagesOnly: true,
+    });
+    expect(afterPage2.hasNewer).toBe(false);
+    expect(afterPage2.messages.map((m) => m.text)).toEqual(['msg-22', 'msg-23', 'msg-24', 'msg-25']);
+
+    // Missing `around` ID (recalled or deleted) falls back cleanly to latest page with aroundFound: false
+    const missingAround = await store.getHistory(uid, { around: 'm_nonexistent_999', limit: 5 });
+    expect(missingAround.aroundFound).toBe(false);
+    expect(missingAround.hasNewer).toBe(false);
+    expect(missingAround.hasMore).toBe(true);
+    expect(missingAround.messages.map((m) => m.text)).toEqual(['msg-21', 'msg-22', 'msg-23', 'msg-24', 'msg-25']);
+
+    // KV mode ignores pagination cleanly and always reports hasMore: false, hasNewer: false
+    const kvOnlyEnv = { TOPIC_MAP: createMemoryKV() };
+    await getStore(kvOnlyEnv).appendExchange(uid, {
+      sender: 'visitor',
+      nowMs: baseMs,
+      nowIso: new Date(baseMs).toISOString(),
+      text: 'kv-only-msg',
+      pmMessageId: 1,
+    });
+    const kvHist = await getStore(kvOnlyEnv).getHistory(uid, { before: baseMs + 5000, limit: 10 });
+    expect(kvHist.messages).toHaveLength(1);
+    expect(kvHist.hasMore).toBe(false);
+    expect(kvHist.hasNewer).toBe(false);
+    expect(kvHist.oldestCursor).toBeNull();
+    expect(kvHist.newestCursor).toBeNull();
+  });
+
+  it('escapes %, _, and \\ in LIKE search, filters by uid/time/limit, excludes internal rows, and skips KV in KV mode', async () => {
+    expect(escapeLikePattern('100%_test\\path')).toBe('100\\%\\_test\\\\path');
+
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = { TOPIC_MAP: kv, DB: db };
+    const store = getStore(env);
+
+    const t1 = Date.UTC(2026, 0, 10, 10, 0, 0);
+    const t2 = Date.UTC(2026, 1, 15, 10, 0, 0);
+    const t3 = Date.UTC(2026, 2, 20, 10, 0, 0);
+
+    await store.appendExchange('92201', {
+      sender: 'visitor',
+      nowMs: t1,
+      nowIso: new Date(t1).toISOString(),
+      text: '折扣 50% 优惠券',
+      pmMessageId: 1,
+    });
+    await store.appendExchange('92201', {
+      sender: 'admin',
+      nowMs: t2,
+      nowIso: new Date(t2).toISOString(),
+      text: '不要被 500 元和 foo_bar 搞混了',
+      pmMessageId: 2,
+    });
+    await store.appendExchange('92202', {
+      sender: 'visitor',
+      nowMs: t2,
+      nowIso: new Date(t2).toISOString(),
+      text: '路径 C:\\Users\\rose 以及 fooXbar',
+      pmMessageId: 3,
+    });
+    await store.appendExchange('92202', {
+      sender: 'visitor',
+      nowMs: t3,
+      nowIso: new Date(t3).toISOString(),
+      text: '',
+      mediaTag: '[文件 invoice_2026.pdf]',
+      pmMessageId: 4,
+    });
+    // Also insert internal archive-only `p_*` and `pm:*` rows containing the same text to ensure exclusion
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO messages (id, uid, sender, text, photo_file_id, created_at)
+           VALUES ('p_legacy_1', '92201', 'visitor', '折扣 50% 归档图', 'file_old', ?)`
+        )
+        .bind(t1),
+      db
+        .prepare(
+          `INSERT INTO messages (id, uid, sender, text, pm_message_id, created_at)
+           VALUES ('pm:99', '92201', 'visitor', '折扣 50% 内部行', 99, ?)`
+        )
+        .bind(t1),
+    ]);
+
+    // `%` must match literal `%` only (NOT `500`) and must exclude `p_*` / `pm:*`
+    const pctRes = await store.searchMessages({ q: '50%' });
+    expect(pctRes.items.map((x) => x.text)).toEqual(['折扣 50% 优惠券']);
+
+    // `_` must match literal `_` only (NOT `fooXbar`)
+    const underRes = await store.searchMessages({ q: 'foo_bar' });
+    expect(underRes.items.map((x) => x.text)).toEqual(['不要被 500 元和 foo_bar 搞混了']);
+
+    // `\` must match literal backslash
+    const slashRes = await store.searchMessages({ q: 'C:\\Users' });
+    expect(slashRes.items.map((x) => x.text)).toEqual(['路径 C:\\Users\\rose 以及 fooXbar']);
+
+    // Matches `media_tag` filename
+    const fileRes = await store.searchMessages({ q: 'invoice_2026' });
+    expect(fileRes.items).toHaveLength(1);
+    expect(fileRes.items[0].mediaTag).toBe('[文件 invoice_2026.pdf]');
+
+    // `uid`, `from`, `to` filters + `limit` pagination
+    const rangeRes = await store.searchMessages({ q: 'foo', from: t2, to: t2, limit: 1 });
+    expect(rangeRes.items).toHaveLength(1);
+    expect(rangeRes.hasMore).toBe(true);
+    expect(rangeRes.nextCursor).toBeTruthy();
+
+    const rangePage2 = await store.searchMessages({
+      q: 'foo',
+      from: t2,
+      to: t2,
+      limit: 1,
+      before: rangeRes.nextCursor.before,
+      beforeId: rangeRes.nextCursor.beforeId,
+    });
+    expect(rangePage2.items).toHaveLength(1);
+    expect(rangePage2.hasMore).toBe(false);
+    expect(rangePage2.items[0].id).not.toBe(rangeRes.items[0].id);
+
+    const uidOnlyRes = await store.searchMessages({ q: 'foo', uid: '92201' });
+    expect(uidOnlyRes.items).toHaveLength(1);
+    expect(uidOnlyRes.items[0].uid).toBe('92201');
+
+    // Overlong query returns empty cleanly
+    const overlong = await store.searchMessages({ q: 'a'.repeat(MAX_SEARCH_QUERY_LEN + 1) });
+    expect(overlong.items).toEqual([]);
+
+    // KV store searchMessages returns supported: false with ZERO KV reads
+    const kvOnly = createMemoryKV();
+    const getSpy = vi.spyOn(kvOnly, 'get');
+    const listSpy = vi.spyOn(kvOnly, 'list');
+    const kvSearch = await getStore({ TOPIC_MAP: kvOnly }).searchMessages({ q: 'test' });
+    expect(kvSearch.supported).toBe(false);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(listSpy).not.toHaveBeenCalled();
+  });
+
+  it('validates chatRetentionDays whitelist and deletes expired D1 messages + paired message_links in bounded batches without KV writes or re-migration', async () => {
+    expect(CHAT_RETENTION_DAYS_OPTIONS).toEqual([0, 180, 365]);
+    expect(normalizeChatRetentionDays(0)).toBe(0);
+    expect(normalizeChatRetentionDays(180)).toBe(180);
+    expect(normalizeChatRetentionDays(365)).toBe(365);
+    expect(normalizeChatRetentionDays(1)).toBe(0);
+    expect(normalizeChatRetentionDays(30)).toBe(0);
+    expect(normalizeChatRetentionDays(-10)).toBe(0);
+    expect(normalizeChatRetentionDays('invalid')).toBe(0);
+
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = { TOPIC_MAP: kv, DB: db };
+    const dayMs = 86400 * 1000;
+    const midnightUtc = Date.UTC(2026, 10, 27, 0, 2, 0);
+
+    // Seed legacy KV history for uid 92301 and migrate it into D1 so `migrated_visitors` is recorded
+    const oldTs = midnightUtc - 220 * dayMs; // 220 days old (>180d, <365d)
+    const recentTs = midnightUtc - 20 * dayMs; // 20 days old (kept under both 180d & 365d)
+    await kv.put(
+      'history:92301',
+      JSON.stringify({
+        photos: [],
+        links: [
+          {
+            id: 'l_legacy_old',
+            url: 'https://legacy-old.example.com',
+            snippet: 'legacy old',
+            sender: 'visitor',
+            at: new Date(oldTs).toISOString(),
+          },
+        ],
+        pmMessageIds: [],
+        messages: [
+          {
+            id: 'm_legacy_old',
+            sender: 'visitor',
+            text: '220天前的老消息',
+            mediaTag: '',
+            photoFileId: '',
+            thumbFileId: '',
+            pmMessageId: 10,
+            topicMsgId: null,
+            at: new Date(oldTs).toISOString(),
+          },
+        ],
+      })
+    );
+    await migrateVisitor(env, '92301');
+
+    // Insert 12 expired messages (each with a linked URL) + 2 recent messages (with a linked URL)
+    const store = getStore(env);
+    for (let i = 1; i <= 12; i += 1) {
+      const ts = midnightUtc - (200 + i) * dayMs;
+      await store.appendExchange('92301', {
+        sender: 'visitor',
+        nowMs: ts,
+        nowIso: new Date(ts).toISOString(),
+        text: `expired-${i} https://expired-${i}.example.com`,
+        urls: [`https://expired-${i}.example.com`],
+        pmMessageId: 100 + i,
+      });
+    }
+    // Also attach a slightly timestamp-skewed link directly to `m_legacy_old` to prove paired deletion by (uid, message_id)
+    await db
+      .prepare(
+        `INSERT INTO message_links (message_id, uid, url, snippet, sender, created_at)
+         VALUES ('m_legacy_old', '92301', 'https://skewed.example.com', 'skew', 'visitor', ?)`
+      )
+      .bind(recentTs)
+      .run();
+
+    for (let i = 1; i <= 2; i += 1) {
+      const ts = recentTs + i * 1000;
+      await store.appendExchange('92301', {
+        sender: 'admin',
+        nowMs: ts,
+        nowIso: new Date(ts).toISOString(),
+        text: `fresh-${i} https://fresh-${i}.example.com`,
+        urls: [`https://fresh-${i}.example.com`],
+        pmMessageId: 200 + i,
+      });
+    }
+
+    // Default config (`chatRetentionDays: 0`, permanent) -> deletes ZERO messages or links
+    const permRes = await cleanupExpiredMaps(env, midnightUtc, { retentionDays: 0 });
+    expect(permRes.deletedMessages).toBe(0);
+    expect(permRes.deletedLinks).toBe(0);
+    expect((await db.prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE uid = '92301'`).first()).cnt).toBe(15);
+
+    // Batched cleanup with retentionDays = 180, batchSize = 5, maxBatches = 2 -> deletes 10 expired messages on Day 1
+    // (total expired = 13: m_legacy_old + 12 expired-*), leaving 3 expired + 2 fresh for Day 2
+    const day1 = await cleanupExpiredMaps(env, midnightUtc, {
+      retentionDays: 180,
+      batchSize: 5,
+      maxBatches: 2,
+    });
+    expect(day1.deletedMessages).toBe(10);
+    expect(day1.retentionBatches).toBe(2);
+    expect(day1.hasMoreExpired).toBe(true);
+    expect((await db.prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE uid = '92301'`).first()).cnt).toBe(5);
+
+    // Day 2 scheduled cron with saved config `chatRetentionDays: 180` finishes the remaining 3 expired messages
+    // AND writes 0 KV keys during scheduled execution
+    await savePanelConfig(env, { pmBot: { chatRetentionDays: 180 } });
+    expect((await loadPanelConfig(env)).pmBot.chatRetentionDays).toBe(180);
+
+    const kvPutSpy = vi.spyOn(kv, 'put');
+    const kvDeleteSpy = vi.spyOn(kv, 'delete');
+    await worker.scheduled({ scheduledTime: midnightUtc }, env, null);
+
+    expect(kvPutSpy).not.toHaveBeenCalled();
+    expect(kvDeleteSpy).not.toHaveBeenCalled();
+
+    // Only the 2 fresh messages and 2 fresh links remain; even the skewed link on `m_legacy_old` is gone
+    const remMsgs = (await db.prepare(`SELECT text FROM messages WHERE uid = '92301' ORDER BY created_at ASC`).all())
+      .results;
+    const remLinks = (
+      await db.prepare(`SELECT url FROM message_links WHERE uid = '92301' ORDER BY created_at ASC`).all()
+    ).results;
+    expect(remMsgs.map((r) => r.text)).toEqual([
+      'fresh-1 https://fresh-1.example.com',
+      'fresh-2 https://fresh-2.example.com',
+    ]);
+    expect(remLinks.map((r) => r.url)).toEqual(['https://fresh-1.example.com', 'https://fresh-2.example.com']);
+
+    // KV legacy backup is untouched, AND reading history again does NOT re-import deleted expired messages
+    expect(await kv.get('history:92301')).toBeTruthy();
+    const afterCleanupHist = await getVisitorHistory(env, '92301');
+    expect(afterCleanupHist.messages).toHaveLength(2);
+    expect(afterCleanupHist.messages.every((m) => m.text.startsWith('fresh-'))).toBe(true);
+    expect(RETENTION_DELETE_BATCH_SIZE).toBe(500);
+  });
+
+  it('enforces admin auth, zero KV reads in KV mode, strict cursor validation, and around fallback on /api/admin/search and /history', async () => {
+    const botToken = '123456:STAGE2_API_TEST';
+    const kv = createMemoryKV();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const adminInit = await signInitData(
+      { auth_date: String(nowSec), user: JSON.stringify({ id: 10001, first_name: 'Owner' }) },
+      botToken
+    );
+    const guestInit = await signInitData(
+      { auth_date: String(nowSec), user: JSON.stringify({ id: 20002, first_name: 'Guest' }) },
+      botToken
+    );
+
+    const kvOnlyEnv = { TOPIC_MAP: kv, BOT_TOKEN: botToken, ADMIN_IDS: '10001' };
+
+    // 1. Non-admin gets 403 on /api/admin/search with 0 KV reads
+    const kvGetSpy = vi.spyOn(kv, 'get');
+    const kvListSpy = vi.spyOn(kv, 'list');
+    const guestSearch = await worker.fetch(
+      new Request('https://panel.test/api/admin/search?q=hello', {
+        headers: { 'X-Telegram-Init-Data': guestInit },
+      }),
+      kvOnlyEnv
+    );
+    expect(guestSearch.status).toBe(403);
+    expect(kvGetSpy).not.toHaveBeenCalled();
+    expect(kvListSpy).not.toHaveBeenCalled();
+
+    // 2. KV-only mode returns 400 on /api/admin/search with ZERO KV reads
+    const kvModeSearch = await worker.fetch(
+      new Request('https://panel.test/api/admin/search?q=hello', {
+        headers: { 'X-Telegram-Init-Data': adminInit },
+      }),
+      kvOnlyEnv
+    );
+    expect(kvModeSearch.status).toBe(400);
+    const kvModeSearchJson = await kvModeSearch.json();
+    expect(kvModeSearchJson).toMatchObject({ ok: false, mode: 'kv', d1Bound: false });
+    expect(kvGetSpy).not.toHaveBeenCalled();
+    expect(kvListSpy).not.toHaveBeenCalled();
+
+    // 3. Seed D1 data for two visitors
+    const db = createD1Shim();
+    const d1Env = { ...kvOnlyEnv, DB: db };
+    await upsertVisitorProfile(d1Env, { id: 92401, first_name: 'Alice', username: 'alice_tg' });
+    await upsertVisitorProfile(d1Env, { id: 92402, first_name: 'Bob', username: 'bob_tg' });
+
+    const baseTs = Date.UTC(2026, 4, 1, 12, 0, 0);
+    const aliceIds = [];
+    for (let i = 1; i <= 8; i += 1) {
+      const ts = baseTs + i * 60_000;
+      const res = await getStore(d1Env).appendExchange('92401', {
+        sender: i % 2 === 0 ? 'admin' : 'visitor',
+        nowMs: ts,
+        nowIso: new Date(ts).toISOString(),
+        text: i === 3 ? '关于 100% 返现的说明' : `Alice 消息 #${i}`,
+        pmMessageId: i,
+      });
+      aliceIds.push(res.message.id);
+    }
+    await getStore(d1Env).appendExchange('92402', {
+      sender: 'visitor',
+      nowMs: baseTs + 9 * 60_000,
+      nowIso: new Date(baseTs + 9 * 60_000).toISOString(),
+      text: 'Bob 提到 100% 折扣和 1000 元',
+      pmMessageId: 1,
+    });
+
+    // 4. /api/admin/search validates empty q, overlong q, bad uid, bad cursor ints, and inverted date range
+    for (const badUrl of [
+      'https://panel.test/api/admin/search?q=',
+      `https://panel.test/api/admin/search?q=${'x'.repeat(MAX_SEARCH_QUERY_LEN + 1)}`,
+      'https://panel.test/api/admin/search?q=hi&uid=abc',
+      'https://panel.test/api/admin/search?q=hi&before=notanint',
+      'https://panel.test/api/admin/search?q=hi&beforeId=5',
+      'https://panel.test/api/admin/search?q=hi&before=1700000000000&beforeId=3.5',
+      'https://panel.test/api/admin/search?q=hi&from=2026-06-02&to=2026-06-01',
+    ]) {
+      const badRes = await worker.fetch(
+        new Request(badUrl, { headers: { 'X-Telegram-Init-Data': adminInit } }),
+        d1Env
+      );
+      expect(badRes.status).toBe(400);
+    }
+
+    // 5. Successful search enriches visitor displayName/username, escapes `%`, supports limit + cursor
+    const searchRes1 = await (
+      await worker.fetch(
+        new Request('https://panel.test/api/admin/search?q=100%25&limit=1', {
+          headers: { 'X-Telegram-Init-Data': adminInit },
+        }),
+        d1Env
+      )
+    ).json();
+    expect(searchRes1.ok).toBe(true);
+    expect(searchRes1.d1Bound).toBe(true);
+    expect(searchRes1.items).toHaveLength(1);
+    expect(searchRes1.items[0].uid).toBe('92402');
+    expect(searchRes1.items[0].visitor).toMatchObject({ userId: '92402', displayName: 'Bob', username: 'bob_tg' });
+    expect(searchRes1.hasMore).toBe(true);
+    expect(searchRes1.nextCursor).toBeTruthy();
+
+    const searchRes2 = await (
+      await worker.fetch(
+        new Request(
+          `https://panel.test/api/admin/search?q=100%25&limit=1&before=${searchRes1.nextCursor.before}&beforeId=${searchRes1.nextCursor.beforeId}`,
+          { headers: { 'X-Telegram-Init-Data': adminInit } }
+        ),
+        d1Env
+      )
+    ).json();
+    expect(searchRes2.ok).toBe(true);
+    expect(searchRes2.items).toHaveLength(1);
+    expect(searchRes2.items[0].uid).toBe('92401');
+    expect(searchRes2.items[0].id).toBe(aliceIds[2]);
+    expect(searchRes2.items[0].visitor).toMatchObject({ userId: '92401', displayName: 'Alice', username: 'alice_tg' });
+    expect(searchRes2.hasMore).toBe(false);
+
+    // 6. /api/admin/visitors/:uid/history validates integer cursor params and mutually exclusive modes
+    for (const badHistUrl of [
+      'https://panel.test/api/admin/visitors/92401/history?before=abc',
+      'https://panel.test/api/admin/visitors/92401/history?before=1700000000000&beforeId=-1',
+      'https://panel.test/api/admin/visitors/92401/history?beforeId=12',
+      'https://panel.test/api/admin/visitors/92401/history?after=12.34',
+      'https://panel.test/api/admin/visitors/92401/history?afterId=12',
+      'https://panel.test/api/admin/visitors/92401/history?limit=0',
+      'https://panel.test/api/admin/visitors/92401/history?before=1700000000000&after=1700000000000',
+      'https://panel.test/api/admin/visitors/92401/history?around=m_1&before=1700000000000',
+    ]) {
+      const badRes = await worker.fetch(
+        new Request(badHistUrl, { headers: { 'X-Telegram-Init-Data': adminInit } }),
+        d1Env
+      );
+      expect(badRes.status).toBe(400);
+    }
+
+    // 7. /history pagination + around jump + graceful around fallback
+    const page1 = await (
+      await worker.fetch(
+        new Request('https://panel.test/api/admin/visitors/92401/history?limit=3', {
+          headers: { 'X-Telegram-Init-Data': adminInit },
+        }),
+        d1Env
+      )
+    ).json();
+    expect(page1.ok).toBe(true);
+    expect(page1.d1Bound).toBe(true);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.hasNewer).toBe(false);
+    expect(page1.messages.map((m) => m.id)).toEqual(aliceIds.slice(5, 8));
+    expect(Number.isSafeInteger(page1.oldestCursor?.ts)).toBe(true);
+    expect(Number.isSafeInteger(page1.oldestCursor?.id)).toBe(true);
+
+    const page2 = await (
+      await worker.fetch(
+        new Request(
+          `https://panel.test/api/admin/visitors/92401/history?limit=3&before=${page1.oldestCursor.ts}&beforeId=${page1.oldestCursor.id}&messagesOnly=1`,
+          { headers: { 'X-Telegram-Init-Data': adminInit } }
+        ),
+        d1Env
+      )
+    ).json();
+    expect(page2.ok).toBe(true);
+    expect(page2.hasMore).toBe(true);
+    expect(page2.messages.map((m) => m.id)).toEqual(aliceIds.slice(2, 5));
+
+    const jumped = await (
+      await worker.fetch(
+        new Request(
+          `https://panel.test/api/admin/visitors/92401/history?around=${encodeURIComponent(aliceIds[2])}&limit=3`,
+          { headers: { 'X-Telegram-Init-Data': adminInit } }
+        ),
+        d1Env
+      )
+    ).json();
+    expect(jumped.ok).toBe(true);
+    expect(jumped.aroundFound).toBe(true);
+    expect(jumped.hasMore).toBe(true);
+    expect(jumped.hasNewer).toBe(true);
+    expect(jumped.messages.map((m) => m.id)).toEqual(aliceIds.slice(1, 4));
+
+    const jumpedMissing = await (
+      await worker.fetch(
+        new Request('https://panel.test/api/admin/visitors/92401/history?around=m_recalled_404&limit=3', {
+          headers: { 'X-Telegram-Init-Data': adminInit },
+        }),
+        d1Env
+      )
+    ).json();
+    expect(jumpedMissing.ok).toBe(true);
+    expect(jumpedMissing.aroundFound).toBe(false);
+    expect(jumpedMissing.hasNewer).toBe(false);
+    expect(jumpedMissing.messages.map((m) => m.id)).toEqual(aliceIds.slice(5, 8));
+
+    // Also direct call to searchVisitorMessages in KV mode stays zero-KV-read
+    const directKv = createMemoryKV();
+    const directGetSpy = vi.spyOn(directKv, 'get');
+    const directSearch = await searchVisitorMessages({ TOPIC_MAP: directKv }, { q: 'anything' });
+    expect(directSearch.supported).toBe(false);
+    expect(directGetSpy).not.toHaveBeenCalled();
+  });
+
+  it('replaces overlapping tail window on live poll (syncing recalls & reactions) while preserving scrolled-up older messages', () => {
+    const makeMsg = (n, extra = {}) => ({
+      id: `m_${n}`,
+      sender: n % 2 === 0 ? 'admin' : 'visitor',
+      text: `msg-${n}`,
+      at: new Date(1710000000000 + n * 1000).toISOString(),
+      ...extra,
+    });
+
+    // 1. User scrolled up to load m_1..m_120 (`m_1..m_60` older page + `m_61..m_120` initial tail)
+    const olderState = {
+      messages: Array.from({ length: 120 }, (_, i) => makeMsg(i + 1)),
+      hasMore: true,
+      oldestCursor: { ts: 1710000001000, id: 1 },
+      newestCursor: { ts: 1710000120000, id: 120 },
+    };
+
+    // Next 6s poll fetches newest 60: m_118 was recalled, m_119 gained reactions, m_121 arrived
+    const polledTail = [];
+    for (let n = 62; n <= 121; n += 1) {
+      if (n === 118) continue; // recalled
+      if (n === 119) {
+        polledTail.push(makeMsg(n, { visitorReaction: '❤️', ownerReaction: '👍' }));
+      } else {
+        polledTail.push(makeMsg(n));
+      }
+    }
+    const merged = mergeLatestHistoryTail(olderState, {
+      messages: polledTail,
+      hasMore: true,
+      oldestCursor: { ts: 1710000062000, id: 62 },
+      newestCursor: { ts: 1710000121000, id: 121 },
+    });
+
+    // Older scrolled-up messages m_1..m_61 are untouched, oldestCursor preserved
+    expect(merged.messages.slice(0, 61).map((m) => m.id)).toEqual(
+      Array.from({ length: 61 }, (_, i) => `m_${i + 1}`)
+    );
+    expect(merged.hasMore).toBe(true);
+    expect(merged.oldestCursor).toEqual({ ts: 1710000001000, id: 1 });
+    expect(merged.newestCursor).toEqual({ ts: 1710000121000, id: 121 });
+
+    // Recalled m_118 is gone, m_119 reactions synced, m_121 appended
+    expect(merged.messages.some((m) => m.id === 'm_118')).toBe(false);
+    expect(merged.messages.find((m) => m.id === 'm_119')).toMatchObject({
+      visitorReaction: '❤️',
+      ownerReaction: '👍',
+    });
+    expect(merged.messages.at(-1).id).toBe('m_121');
+
+    // 2. Reaction cleared & boundary message m_61 recalled (latest now starts at m_60)
+    const boundaryTail = [makeMsg(60)];
+    for (let n = 62; n <= 121; n += 1) {
+      if (n === 118) continue;
+      boundaryTail.push(makeMsg(n)); // m_119 reactions cleared
+    }
+    const afterBoundaryRecall = mergeLatestHistoryTail(merged, {
+      messages: boundaryTail,
+      hasMore: true,
+      oldestCursor: { ts: 1710000060000, id: 60 },
+      newestCursor: { ts: 1710000121000, id: 121 },
+    });
+    expect(afterBoundaryRecall.messages.some((m) => m.id === 'm_61')).toBe(false);
+    expect(afterBoundaryRecall.messages.find((m) => m.id === 'm_119')?.visitorReaction).toBeUndefined();
+    expect(afterBoundaryRecall.messages.slice(0, 60).map((m) => m.id)).toEqual(
+      Array.from({ length: 60 }, (_, i) => `m_${i + 1}`)
+    );
+
+    // 3. Oldest visible message M0 deleted on server (when conversation >60 messages):
+    //    existing = [M0, M1..M59], poll returns [M-1, M1..M59] -> M0 MUST disappear and M-1 MUST come first
+    const sixtyWindow = {
+      messages: Array.from({ length: 60 }, (_, i) => makeMsg(i + 10)), // m_10 .. m_69
+      hasMore: true,
+      oldestCursor: { ts: 1710000010000, id: 10 },
+      newestCursor: { ts: 1710000069000, id: 69 },
+    };
+    const afterM0DeletedPoll = [
+      makeMsg(9), // M-1 (older than m_10, pulled into the 60-msg tail after m_10 was deleted)
+      ...Array.from({ length: 59 }, (_, i) => makeMsg(i + 11)), // m_11 .. m_69
+    ];
+    const afterM0Merged = mergeLatestHistoryTail(sixtyWindow, {
+      messages: afterM0DeletedPoll,
+      hasMore: true,
+      oldestCursor: { ts: 1710000009000, id: 9 },
+      newestCursor: { ts: 1710000069000, id: 69 },
+    });
+    expect(afterM0Merged.messages.some((m) => m.id === 'm_10')).toBe(false);
+    expect(afterM0Merged.messages.slice(0, 3).map((m) => m.id)).toEqual(['m_9', 'm_11', 'm_12']);
+    expect(afterM0Merged.messages).toHaveLength(60);
+    expect(afterM0Merged.oldestCursor).toEqual({ ts: 1710000009000, id: 9 });
+    expect(afterM0Merged.prepended).toBe(false);
+
+    // 3b. Suffix-subset expansion (e.g. jumped via `around` to a recent message 5 from end,
+    //     returning 34 msgs [m_67..m_100], then 6s poll fetches latest 60 [m_41..m_100]):
+    //     must flag `prepended: true` so the chat stream preserves visual scrollTop
+    const aroundNearEndState = {
+      messages: Array.from({ length: 34 }, (_, i) => makeMsg(i + 67)), // m_67 .. m_100
+      hasMore: true,
+      oldestCursor: { ts: 1710000067000, id: 67 },
+      newestCursor: { ts: 1710000100000, id: 100 },
+    };
+    const expandedPoll = mergeLatestHistoryTail(aroundNearEndState, {
+      messages: Array.from({ length: 60 }, (_, i) => makeMsg(i + 41)), // m_41 .. m_100
+      hasMore: true,
+      oldestCursor: { ts: 1710000041000, id: 41 },
+      newestCursor: { ts: 1710000100000, id: 100 },
+    });
+    expect(expandedPoll.messages).toHaveLength(60);
+    expect(expandedPoll.messages[0].id).toBe('m_41');
+    expect(expandedPoll.prepended).toBe(true);
+    expect(expandedPoll.anchorId).toBe('m_67');
+    expect(expandedPoll.oldestCursor).toEqual({ ts: 1710000041000, id: 41 });
+
+    // 4. Complete conversation (`hasMore: false`): recall of oldest message m_1 removes it cleanly
+    const smallState = {
+      messages: [makeMsg(1), makeMsg(2), makeMsg(3)],
+      hasMore: false,
+      oldestCursor: { ts: 1710000001000, id: 1 },
+      newestCursor: { ts: 1710000003000, id: 3 },
+    };
+    const smallAfter = mergeLatestHistoryTail(smallState, {
+      messages: [makeMsg(2), makeMsg(3)],
+      hasMore: false,
+      oldestCursor: { ts: 1710000002000, id: 2 },
+      newestCursor: { ts: 1710000003000, id: 3 },
+    });
+    expect(smallAfter.messages.map((m) => m.id)).toEqual(['m_2', 'm_3']);
+
+    // 4. Disjoint burst (>60 new messages, zero overlap) resets to latest window without leaving an invisible gap
+    const disjoint = mergeLatestHistoryTail(olderState, {
+      messages: [makeMsg(201), makeMsg(202)],
+      hasMore: true,
+      oldestCursor: { ts: 1710000201000, id: 201 },
+      newestCursor: { ts: 1710000202000, id: 202 },
+    });
+    expect(disjoint.messages.map((m) => m.id)).toEqual(['m_201', 'm_202']);
+    expect(disjoint.oldestCursor).toEqual({ ts: 1710000201000, id: 201 });
+
+    // 5. History cleared on server -> empty list
+    expect(mergeLatestHistoryTail(olderState, { messages: [], hasMore: false }).messages).toEqual([]);
+
+    // 6. Prepend / append dedup, cursor URL formatting & highlight segmentation
+    expect(prependOlderHistory([makeMsg(3), makeMsg(4)], [makeMsg(1), makeMsg(2), makeMsg(3)]).map((m) => m.id)).toEqual([
+      'm_1',
+      'm_2',
+      'm_3',
+      'm_4',
+    ]);
+    expect(appendNewerHistory([makeMsg(1), makeMsg(2)], [makeMsg(2), makeMsg(3)]).map((m) => m.id)).toEqual([
+      'm_1',
+      'm_2',
+      'm_3',
+    ]);
+    expect(buildHistoryUrl('92401', { limit: 60, beforeCursor: { ts: 1710000001000, id: 42 }, messagesOnly: true })).toBe(
+      '/api/admin/visitors/92401/history?limit=60&before=1710000001000&beforeId=42&messagesOnly=1'
+    );
+    expect(buildSearchUrl({ q: '50%', uid: '92401', cursor: { before: 1710000001000, beforeId: 9 } })).toBe(
+      '/api/admin/search?q=50%25&uid=92401&before=1710000001000&beforeId=9'
+    );
+    expect(splitHighlightSegments('Hello Rose hello', 'hello')).toEqual([
+      { text: 'Hello', match: true },
+      { text: ' Rose ', match: false },
+      { text: 'hello', match: true },
+    ]);
+    // Unicode characters whose .toLowerCase() changes string length (e.g. Turkish İ) must not shift indices
+    expect(splitHighlightSegments('İstanbul rose test', 'rose')).toEqual([
+      { text: 'İstanbul ', match: false },
+      { text: 'rose', match: true },
+      { text: ' test', match: false },
+    ]);
+  });
+});
+
+describe('Theme presets & frosted glass dock style', () => {
+  it('validates themePreset and dockStyle whitelists, preserves legacy defaults, and exposes them in public config', async () => {
+    expect(DEFAULT_THEME_PRESET).toBe('rose');
+    expect(DEFAULT_DOCK_STYLE).toBe('solid');
+    expect(THEME_PRESET_IDS).toEqual(['rose', 'ocean', 'matcha', 'lavender', 'mono']);
+    expect(DOCK_STYLE_IDS).toEqual(['solid', 'glass']);
+
+    expect(normalizeThemePreset('OCEAN')).toBe('ocean');
+    expect(normalizeThemePreset('matcha')).toBe('matcha');
+    expect(normalizeThemePreset('invalid_theme')).toBe('rose');
+    expect(normalizeThemePreset(null)).toBe('rose');
+
+    expect(normalizeDockStyle('GLASS')).toBe('glass');
+    expect(normalizeDockStyle('solid')).toBe('solid');
+    expect(normalizeDockStyle('neon')).toBe('solid');
+
+    expect(getThemePresetMeta('ocean').name).toBe('海盐晴蓝');
+    expect(getDockStyleMeta('glass').name).toBe('轻磨砂玻璃');
+    expect(getThemeChromeBg('light', 'ocean')).toBe('#f3f7fb');
+    expect(getThemeChromeBg('dark', 'ocean')).toBe('#0f141a');
+    expect(getThemeChromeBg('light', 'unknown')).toBe('#faf4f5');
+
+    const kv = createMemoryKV();
+    const env = { TOPIC_MAP: kv };
+
+    // Brand-new deployment (no saved config in KV) populates ui.themePreset & ui.dockStyle via mergeConfig
+    const freshCfg = await loadPanelConfig(env);
+    expect(freshCfg.ui).toEqual({
+      navOrder: DEFAULT_NAV_ORDER,
+      themePreset: 'rose',
+      dockStyle: 'solid',
+    });
+
+    // Legacy KV config without ui.themePreset / ui.dockStyle falls back cleanly to rose + solid
+    await kv.put('config:panel', JSON.stringify({ profile: { displayName: 'LegacyCard' } }));
+    const legacyCfg = await loadPanelConfig(env);
+    expect(legacyCfg.ui.themePreset).toBe('rose');
+    expect(legacyCfg.ui.dockStyle).toBe('solid');
+    expect(sanitizePublicConfig(legacyCfg, env, false).ui).toEqual({
+      navOrder: DEFAULT_NAV_ORDER,
+      themePreset: 'rose',
+      dockStyle: 'solid',
+    });
+
+    // Saving valid preset + glass dock persists and survives reload; invalid inputs safely fall back
+    await savePanelConfig(env, { ui: { themePreset: 'lavender', dockStyle: 'glass' } });
+    const saved = await loadPanelConfig(env);
+    expect(saved.ui.themePreset).toBe('lavender');
+    expect(saved.ui.dockStyle).toBe('glass');
+    expect(sanitizePublicConfig(saved, env, false).ui).toMatchObject({
+      themePreset: 'lavender',
+      dockStyle: 'glass',
+    });
+
+    await savePanelConfig(env, { ui: { themePreset: '<script>', dockStyle: 'bogus' } });
+    const sanitized = await loadPanelConfig(env);
+    expect(sanitized.ui.themePreset).toBe('rose');
+    expect(sanitized.ui.dockStyle).toBe('solid');
+  });
+
+  it('injects active themePreset, dockStyle, and matching theme-color into 0ms splash HTML', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      TOPIC_MAP: kv,
+      ASSETS: {
+        async fetch() {
+          return new Response(
+            '<!DOCTYPE html><html><head><meta name="theme-color" content="#FAF4F5" /><title>RosePanel</title></head><body></body></html>',
+            { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+          );
+        },
+      },
+    };
+    await savePanelConfig(env, { ui: { themePreset: 'matcha', dockStyle: 'glass' } });
+
+    const res = await worker.fetch(new Request('https://panel.test/'), env);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f8f5" />');
+    expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101613" />');
+    expect(html).toContain(`"themePreset":"matcha"`);
+    expect(html).toContain(`"dockStyle":"glass"`);
+    expect(html).toContain(`document.documentElement.setAttribute('data-palette',"matcha")`);
+    expect(html).toContain(`document.documentElement.setAttribute('data-dock',"glass")`);
+  });
+});
+
+describe('Cloudflare D1 Stage 3: visitors, atomic rate_limits, visit_seen & visitor card resilience (v2.2)', () => {
+  it('upgrades an existing v1 D1 database to schema_version 2 without data loss and creates Stage 3 tables & indexes', async () => {
+    const db = createD1Shim();
+    // Simulate a live v2.0/v2.1 D1 database with schema_version = '1' and an existing message row
+    await db.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO meta (key, value) VALUES ('schema_version', '1');
+      CREATE TABLE messages (
+        id TEXT NOT NULL, uid TEXT NOT NULL, sender TEXT NOT NULL, pm_message_id INTEGER,
+        topic_msg_id INTEGER, topic_copy_id INTEGER, topic_thread_id INTEGER, topic_chat_id TEXT,
+        dm_msg_id INTEGER, dm_copy_id INTEGER, text TEXT, media_tag TEXT, photo_file_id TEXT,
+        thumb_file_id TEXT, sticker_file_id TEXT, sticker_format TEXT, visitor_reaction TEXT,
+        owner_reaction TEXT, created_at INTEGER NOT NULL, PRIMARY KEY (uid, id)
+      );
+      INSERT INTO messages (id, uid, sender, text, created_at) VALUES ('m_old_1', '93100', 'visitor', 'pre-v2.2 msg', 1700000000000);
+    `);
+
+    const env = { TOPIC_MAP: createMemoryKV(), DB: db };
+    const version = await ensureSchema(env);
+    expect(version).toBe(SCHEMA_VERSION);
+    expect(await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first('value')).toBe(
+      String(SCHEMA_VERSION)
+    );
+
+    // Existing v1 data preserved
+    const preserved = await db.prepare(`SELECT text FROM messages WHERE uid = '93100'`).first('text');
+    expect(preserved).toBe('pre-v2.2 msg');
+
+    // Stage 3 + music_tracks tables & indexes exist
+    const indexes = (
+      await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name`).all()
+    ).results.map((r) => r.name);
+    expect(indexes).toContain('idx_visitors_last_seen');
+    expect(indexes).toContain('idx_rate_limits_expires');
+    expect(indexes).toContain('idx_music_tracks_order');
+    expect(indexes).toContain('idx_music_tracks_uniq_nonempty');
+  });
+
+  it('stores visitors in D1 with 0 KV churn, supports lazy single-visitor fallback & one-time KV backfill without deleting KV', async () => {
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = { TOPIC_MAP: kv, DB: db, SUPERGROUP_ID: '-100777888' };
+
+    // Pre-seed legacy KV visitor profiles + index + orphan banned:* key
+    await kv.put('user:93001', JSON.stringify({ first_name: 'LegacyOne', thread_id: 11, msg_count: 5, last_seen_at: '2026-01-01T00:00:00.000Z' }));
+    await kv.put('user:93002', JSON.stringify({ first_name: 'LegacyTwo', source: 'site', last_seen_at: '2026-01-02T00:00:00.000Z' }));
+    await kv.put('visitors:index', JSON.stringify(['93001', '93002']));
+    await kv.put('banned:93003', '1'); // pre-v1.5.3 orphan ban without user:93003
+
+    expect(await isVisitorsBackfilled(env)).toBe(false);
+
+    // 1. Lazy single-visitor read BEFORE full backfill imports 93001 from KV without deleting KV
+    const kvPutSpy = vi.spyOn(kv, 'put');
+    const kvDelSpy = vi.spyOn(kv, 'delete');
+    const detail1 = await getVisitorDetail(env, '93001');
+    expect(detail1?.displayName).toBe('LegacyOne');
+    expect(detail1?.msg_count).toBe(5);
+    expect(await kv.get('user:93001')).not.toBeNull();
+    expect(kvPutSpy).not.toHaveBeenCalled();
+    expect(kvDelSpy).not.toHaveBeenCalled();
+
+    // 2. Writing a fresh visitor in D1 performs 0 KV writes to user:*, visitors:index, or cache:visitor_summary
+    await upsertVisitorProfile(
+      env,
+      { id: 93004, first_name: 'FreshD1', username: 'fresh_d1' },
+      { incrementMsg: true, lastPreview: 'D1 hello' }
+    );
+    await recordVisitorExchange(
+      env,
+      '93004',
+      { message_id: 10, text: 'hello D1 visitors' },
+      { sender: 'visitor', pmMessageId: 10, preview: 'hello D1 visitors' }
+    );
+    expect(await kv.get('user:93004')).toBeNull();
+    expect(await kv.get('cache:visitor_summary')).toBeNull();
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // 3. First listVisitors runs one-time backfill (importing 93002 + orphan banned 93003) and marks meta flag
+    const listed1 = await listVisitors(env);
+    expect(await isVisitorsBackfilled(env)).toBe(true);
+    expect(listed1.stats.total).toBe(4);
+    expect(listed1.items.map((v) => v.userId).sort()).toEqual(['93001', '93002', '93003', '93004']);
+    expect(listed1.items.find((v) => v.userId === '93003')?.isBanned).toBe(true);
+    // Legacy KV backups are NEVER deleted
+    expect(await kv.get('user:93001')).not.toBeNull();
+    expect(await kv.get('user:93002')).not.toBeNull();
+    expect(await kv.get('visitors:index')).not.toBeNull();
+    expect(await kv.get('cache:visitor_summary')).toBeNull();
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // 4. Subsequent getVisitorOverview hits D1 meta cache with 0 kv.list, 0 kv.get, and 0 kv.put calls,
+    //    AND stays cache-warm across routine messages from existing visitors!
+    const listSpy = vi.spyOn(kv, 'list');
+    const getSpy = vi.spyOn(kv, 'get');
+    const ov = await getVisitorOverview(env);
+    expect(ov.stats.total).toBe(4);
+    expect(ov.cached).toBe(true);
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // Routine message from existing visitor 93004 must NOT invalidate overview cache
+    await upsertVisitorProfile(env, { id: 93004, first_name: 'FreshD1', username: 'fresh_d1' }, { incrementMsg: true, lastPreview: 'second msg' });
+    await recordVisitorExchange(env, '93004', { message_id: 11, text: 'second msg' }, { sender: 'visitor', pmMessageId: 11, preview: 'second msg' });
+    getSpy.mockClear();
+    const ovStillWarm = await getVisitorOverview(env);
+    expect(ovStillWarm.cached).toBe(true);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // 5. Direct ban action on an unseen UID ensures it is inserted into D1 `visitors` with non-null last_seen_at
+    const bannedNew = await applyVisitorAction(env, '93005', 'ban');
+    expect(bannedNew.isBanned).toBe(true);
+    expect(bannedNew.last_seen_at).toBeTruthy();
+    // Orphan banned placeholder 93003 also received non-null last_seen_at so it never drops off the bottom
+    const orphanRow = await db.prepare(`SELECT last_seen_at FROM visitors WHERE uid = '93003'`).first();
+    expect(orphanRow?.last_seen_at).toBeGreaterThan(0);
+    // Overview cache was invalidated immediately on mutation
+    const ovAfterBan = await getVisitorOverview(env);
+    expect(ovAfterBan.cached).toBe(false);
+    expect(ovAfterBan.stats.banned).toBe(2);
+    const bannedList = await listVisitors(env, { filter: 'banned' });
+    expect(bannedList.items.map((v) => v.userId).sort()).toEqual(['93003', '93005']);
+
+    // 6. Backfill advances cleanly past 350 stale `visitors:index` entries and finishes within bounded runs
+    const staleKv = createMemoryKV();
+    const staleIds = Array.from({ length: 350 }, (_, i) => String(800000 + i));
+    await staleKv.put('visitors:index', JSON.stringify(staleIds));
+    await staleKv.put('user:800349', JSON.stringify({ first_name: 'TailSurvivor', last_seen_at: '2026-02-01T00:00:00.000Z' }));
+    const staleDb = createD1Shim();
+    const staleEnv = { TOPIC_MAP: staleKv, DB: staleDb };
+    const r1 = await ensureVisitorsBackfilled(staleEnv);
+    expect(r1.finished).toBe(false);
+    const r2 = await ensureVisitorsBackfilled(staleEnv);
+    expect(r2.finished).toBe(false);
+    const r3 = await ensureVisitorsBackfilled(staleEnv);
+    expect(r3.finished).toBe(true);
+    expect(await isVisitorsBackfilled(staleEnv)).toBe(true);
+    expect((await getVisitorDetail(staleEnv, '800349'))?.displayName).toBe('TailSurvivor');
+
+    // 7. Large legacy KV (>900 `user:*` keys): list backfill stops at 6-run cap (0 further kv.list calls),
+    //    while `visitors_kv_migrated` stays false so lazy single-visitor fallback still recovers user #1000!
+    const bigStore = new Map();
+    for (let i = 1; i <= 1000; i += 1) {
+      const u = String(900000 + i);
+      bigStore.set(
+        `user:${u}`,
+        JSON.stringify({ first_name: `Old_${i}`, thread_id: i, msg_count: i, note: `note_${i}`, last_seen_at: '2026-01-10T00:00:00.000Z' })
+      );
+    }
+    const bigKv = {
+      async get(key, opts) {
+        if (!bigStore.has(key)) return null;
+        const raw = bigStore.get(key);
+        return opts === 'json' || opts?.type === 'json' ? JSON.parse(raw) : raw;
+      },
+      async put(key, val) {
+        bigStore.set(key, String(val));
+      },
+      async delete(key) {
+        bigStore.delete(key);
+      },
+      async list({ prefix = '', limit = 1000, cursor } = {}) {
+        const all = Array.from(bigStore.keys()).filter((k) => k.startsWith(prefix));
+        const start = cursor ? Number(cursor) : 0;
+        const page = all.slice(start, start + limit);
+        const next = start + page.length;
+        const complete = next >= all.length;
+        return {
+          keys: page.map((name) => ({ name })),
+          list_complete: complete,
+          ...(complete ? {} : { cursor: String(next) }),
+        };
+      },
+    };
+    const bigDb = createD1Shim();
+    const bigEnv = { TOPIC_MAP: bigKv, DB: bigDb };
+    let lastRes = null;
+    for (let run = 1; run <= 6; run += 1) {
+      lastRes = await ensureVisitorsBackfilled(bigEnv);
+    }
+    expect(lastRes?.stoppedByCap).toBe(true);
+    expect(lastRes?.finished).toBe(false);
+    expect(await isVisitorsBackfilled(bigEnv)).toBe(false);
+
+    // 7th call is a no-op with 0 kv.list calls
+    const bigListSpy = vi.spyOn(bigKv, 'list');
+    const afterCap = await ensureVisitorsBackfilled(bigEnv);
+    expect(afterCap.alreadyDone).toBe(true);
+    expect(bigListSpy).not.toHaveBeenCalled();
+
+    // Visitor #1000 (beyond 6 * 150 = 900 cap) is still recovered cleanly via lazy fallback (no duplicate topic!)
+    const detail1000 = await getVisitorDetail(bigEnv, '901000');
+    expect(detail1000?.displayName).toBe('Old_1000');
+    expect(detail1000?.thread_id).toBe(1000);
+    expect(detail1000?.msg_count).toBe(1000);
+    expect(detail1000?.note).toBe('note_1000');
+
+    // 8. migrateVisitor also imports KV `user:{uid}` when migrating a visitor on a fresh DB
+    const db2 = createD1Shim();
+    const env2 = { TOPIC_MAP: kv, DB: db2 };
+    await migrateVisitor(env2, '93002');
+    const row2 = await db2.prepare(`SELECT uid, source FROM visitors WHERE uid = ?`).bind('93002').first();
+    expect(row2).toEqual({ uid: '93002', source: 'site' });
+    expect(await kv.get('user:93002')).not.toBeNull();
+  });
+
+  it('enforces atomic D1 rate_limits under concurrency, resets after expiry, and purges expired rows on daily cron', async () => {
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = { TOPIC_MAP: kv, DB: db };
+    const kvPutSpy = vi.spyOn(kv, 'put');
+
+    const t0 = Date.UTC(2026, 6, 1, 12, 0, 0);
+    // 25 concurrent requests against limit = 10 -> strictly 10 allowed, 15 blocked
+    const burst = await Promise.all(
+      Array.from({ length: 25 }, () => checkRateLimit(env, 'rl:msg:94001', 10, 60, t0))
+    );
+    expect(burst.filter(Boolean)).toHaveLength(10);
+    expect(burst.filter((ok) => !ok)).toHaveLength(15);
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // Still blocked 1ms before expiry
+    expect(await checkRateLimit(env, 'rl:msg:94001', 10, 60, t0 + 59_999)).toBe(false);
+
+    // Atomically resets to count = 1 at exact expiry boundary
+    expect(await checkRateLimit(env, 'rl:msg:94001', 10, 60, t0 + 60_000)).toBe(true);
+    const activeRow = await db.prepare(`SELECT count, expires_at FROM rate_limits WHERE key = ?`).bind('rl:msg:94001').first();
+    expect(activeRow).toEqual({ count: 1, expires_at: t0 + 120_000 });
+
+    // Seed an already-expired rate_limit row and verify daily cron purges ONLY expired rows
+    await checkRateLimit(env, 'rl:msg:94002', 5, 60, t0 - 120_000);
+    const midnightUtc = Date.UTC(2026, 6, 1, 12, 1, 30); // activeRow expires at 12:02:00; 94002 expired at 11:59:00
+    const cleaned = await cleanupExpiredMaps(env, midnightUtc);
+    expect(cleaned.deletedRateLimits).toBe(1);
+    const remainingKeys = (await db.prepare(`SELECT key FROM rate_limits ORDER BY key`).all()).results.map((r) => r.key);
+    expect(remainingKeys).toEqual(['rl:msg:94001']);
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // Fail-open on transient D1 error so visitor messages are never silently dropped
+    const brokenEnv = {
+      TOPIC_MAP: kv,
+      DB: {
+        prepare() {
+          throw new Error('D1 transient error');
+        },
+        async batch() {
+          throw new Error('D1 transient error');
+        },
+      },
+    };
+    expect(await checkRateLimit(brokenEnv, 'rl:msg:94009', 10, 60, t0)).toBe(true);
+  });
+
+  it('preserves mid-month KV visit counts without double-counting, purges old visit_seen months, and fails open', async () => {
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const botToken = '123456:D1_VISIT_CONC';
+    const env = { TOPIC_MAP: kv, DB: db, BOT_TOKEN: botToken, ADMIN_IDS: '900001' };
+    const cfg = { community: { timezoneOffsetHours: 8 } };
+    const julyDate = new Date('2026-07-15T08:00:00Z'); // 202607
+    const augDate = new Date('2026-08-02T08:00:00Z'); // 202608
+    const sepDate = new Date('2026-09-02T08:00:00Z'); // 202609
+
+    // Pre-upgrade KV counts: June had 15, July already had 10 (including returning visitor 96000)
+    await kv.put('visit:count:202606', JSON.stringify({ n: 15 }));
+    await kv.put('visit:count:202607', JSON.stringify({ n: 10 }));
+    await kv.put('visit:seen:202607:96000', '1');
+
+    const kvPutSpy = vi.spyOn(kv, 'put');
+
+    // 20 distinct visitors (96000 is already in KV, 96001..96019 are 19 brand-new) + 10 duplicates
+    const uids = [
+      ...Array.from({ length: 20 }, (_, i) => String(96000 + i)),
+      ...Array.from({ length: 10 }, (_, i) => String(96000 + i)),
+    ];
+    await Promise.all(uids.map((uid) => recordMonthlyVisit(env, uid, cfg, julyDate)));
+    // Exact continuity: July = 10 (KV) + 19 (new in D1, 96000 flagged in_kv=1) = 29; June = 15 (KV)
+    expect(await getVisitStats(env, cfg, julyDate)).toEqual({ thisMonth: 29, lastMonth: 15 });
+    expect(kvPutSpy).not.toHaveBeenCalled();
+
+    // Repeat visit by 96000 in July hits D1 first -> 0 KV reads
+    const kvGetSpy = vi.spyOn(kv, 'get');
+    await recordMonthlyVisit(env, '96000', cfg, julyDate);
+    expect(kvGetSpy).not.toHaveBeenCalled();
+
+    // Next month (Aug > visit_d1_since 202607): pure D1 with 0 KV reads for August, keeps July = 29 as lastMonth
+    await recordMonthlyVisit(env, '96000', cfg, augDate);
+    kvGetSpy.mockClear();
+    expect(await getVisitStats(env, cfg, augDate, { includeLastMonth: false })).toEqual({ thisMonth: 1 });
+    expect(kvGetSpy).not.toHaveBeenCalled();
+    expect(await getVisitStats(env, cfg, augDate)).toEqual({ thisMonth: 1, lastMonth: 29 });
+
+    // Daily cleanup in Nov 2026 purges visit_seen months < 202609 (202607 & 202608 deleted; 202609 preserved)
+    await recordMonthlyVisit(env, '96001', cfg, sepDate);
+    const cleaned = await cleanupExpiredMaps(env, Date.UTC(2026, 10, 5, 0, 2, 0)); // 2026-11-05 UTC -> cutoff 202609
+    expect(cleaned.deletedVisitSeen).toBe(21); // 20 July rows + 1 Aug row
+    const remainingMonths = (await db.prepare(`SELECT DISTINCT month FROM visit_seen`).all()).results.map((r) => r.month);
+    expect(remainingMonths).toEqual(['202609']);
+
+    // Fail-open when D1 throws during /api/bootstrap
+    const brokenDb = {
+      prepare() {
+        throw new Error('D1 transient unavailable');
+      },
+      async batch() {
+        throw new Error('D1 transient unavailable');
+      },
+    };
+    const brokenEnv = { TOPIC_MAP: kv, DB: brokenDb, BOT_TOKEN: botToken, ADMIN_IDS: '900001' };
+    const guestInit = await signInitData(
+      { user: JSON.stringify({ id: 96999, first_name: 'FailOpen' }), auth_date: Math.floor(Date.now() / 1000) },
+      botToken
+    );
+    const res = await worker.fetch(
+      new Request('https://panel.test/api/bootstrap', { headers: { 'X-Telegram-Init-Data': guestInit } }),
+      brokenEnv
+    );
+    expect(res.status).toBe(200);
+    expect((await res.json()).ok).toBe(true);
+  });
+
+  it('delivers username-less visitor card with 400-only mention fallback, no duplicate on 500, and 0 KV writes on repeat topic PMs', async () => {
+    const kv = createMemoryKV();
+    const db = createD1Shim();
+    const env = {
+      TOPIC_MAP: kv,
+      DB: db,
+      BOT_TOKEN: '123456:CARD_FALLBACK',
+      ADMIN_IDS: '10001',
+      SUPERGROUP_ID: '-100555666',
+    };
+    await kv.put('verified:95001', 'emoji:v1');
+
+    const origFetch = globalThis.fetch;
+    const calls = [];
+    let simulate500 = false;
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const method = String(url).split('/').pop();
+      const body = init?.body ? JSON.parse(init.body) : {};
+      calls.push({ method, body });
+      if (method === 'createForumTopic') {
+        return new Response(JSON.stringify({ ok: true, result: { message_thread_id: 777 } }), { status: 200 });
+      }
+      if (simulate500 && method === 'sendMessage' && String(body.text || '').includes('访客资料卡')) {
+        return new Response(JSON.stringify({ ok: false, error_code: 500, description: 'Internal Server Error' }), {
+          status: 500,
+        });
+      }
+      // Simulate Telegram rejecting tg://user?id= mention on the first card sendMessage (400)
+      if (method === 'sendMessage' && String(body.text || '').includes('tg://user?id=95001')) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: BUTTON_USER_PRIVACY_RESTRICTED' }),
+          { status: 400 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: calls.length + 100 } }), { status: 200 });
+    });
+
+    try {
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 1,
+            from: { id: 95001, first_name: 'NoHandle' },
+            chat: { id: 95001, type: 'private' },
+            text: '你好，我没有用户名',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+
+      const fallbackCard = calls.find(
+        (c) =>
+          c.method === 'sendMessage' &&
+          c.body.chat_id === '-100555666' &&
+          c.body.message_thread_id === 777 &&
+          String(c.body.text || '').includes('访客资料卡') &&
+          !String(c.body.text || '').includes('tg://user?id=95001')
+      );
+      expect(fallbackCard).toBeTruthy();
+      expect(fallbackCard.body.text).toContain('<b>NoHandle</b>');
+      expect(fallbackCard.body.text).toContain('<i>未设置</i>');
+      expect(calls.some((c) => c.method === 'copyMessage' && c.body.message_thread_id === 777)).toBe(true);
+
+      // Second PM from same visitor in existing topic performs 0 KV puts (no redundant `thread:777` rewrite!)
+      const kvPutSpy = vi.spyOn(kv, 'put');
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 2,
+            from: { id: 95001, first_name: 'NoHandle' },
+            chat: { id: 95001, type: 'private' },
+            text: '第二条消息',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(kvPutSpy).not.toHaveBeenCalled();
+
+      // A 500 error on sendVisitorCardMessage must NOT trigger a duplicate fallback sendMessage
+      simulate500 = true;
+      calls.length = 0;
+      await kv.put('verified:95002', 'emoji:v1');
+      await expect(
+        handleTelegramUpdate(
+          {
+            message: {
+              message_id: 10,
+              from: { id: 95002, first_name: 'Err500' },
+              chat: { id: 95002, type: 'private' },
+              text: '触发500',
+            },
+          },
+          env,
+          'https://panel.test'
+        )
+      ).rejects.toThrow(/Internal Server Error/);
+      const cardAttempts = calls.filter((c) => c.method === 'sendMessage' && String(c.body.text || '').includes('访客资料卡'));
+      expect(cardAttempts).toHaveLength(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('Pre-release hygiene: unified command menus, dead config removal & statusTone normalization', () => {
+  it('builds consistent command sets across private, group, admin, and supergroup scopes', () => {
+    const basic = buildBotCommandSets({ community: { enableCheckin: false } });
+    expect(basic.privateCommands.map((c) => c.command)).toEqual(['start', 'panel']);
+    expect(basic.groupCommands.map((c) => c.command)).toEqual(['panel']);
+    expect(basic.adminPrivateCommands.map((c) => c.command)).toEqual([
+      'start',
+      'panel',
+      'set',
+      'add',
+      'resetbadge',
+      'cancel',
+    ]);
+    expect(basic.supergroupAdminCommands.map((c) => c.command)).toEqual([
+      'info',
+      'del',
+      'ban',
+      'unban',
+      'trust',
+      'close',
+      'panel',
+    ]);
+
+    const withCheckin = buildBotCommandSets({ community: { enableCheckin: true } });
+    expect(withCheckin.privateCommands.map((c) => c.command)).toContain('checkin');
+    expect(withCheckin.adminPrivateCommands.map((c) => c.command)).toContain('checkin');
+    expect(withCheckin.groupCommands.map((c) => c.command)).toEqual(['panel', 'checkin', 'rank']);
+  });
+
+  it('drops unused default config fields and normalizes profile.statusTone whitelist', async () => {
+    expect(DEFAULT_CONFIG.pmBot).not.toHaveProperty('autoAckEnabled');
+    expect(DEFAULT_CONFIG.probe).not.toHaveProperty('subtitle');
+
+    const kv = createMemoryKV();
+    const env = { TOPIC_MAP: kv };
+
+    const busySaved = await savePanelConfig(env, { profile: { statusTone: 'busy' } });
+    expect(busySaved.profile.statusTone).toBe('busy');
+
+    const awaySaved = await savePanelConfig(env, { profile: { statusTone: 'away' } });
+    expect(awaySaved.profile.statusTone).toBe('away');
+
+    const badSaved = await savePanelConfig(env, { profile: { statusTone: 'purple' } });
+    expect(badSaved.profile.statusTone).toBe('online');
+  });
+});
+
+describe('Awaiting-reply tracking, scene status quick API & pre-PM verification notice', () => {
+  it.each(['kv', 'd1'])('tracks awaitingReply across visitor/admin turns and filters awaiting visitors [%s]', async (mode) => {
+    const kv = createMemoryKV();
+    const env = mode === 'd1' ? { TOPIC_MAP: kv, DB: createD1Shim() } : { TOPIC_MAP: kv };
+
+    await upsertVisitorProfile(env, { id: 88101, first_name: 'Alice' }, { incrementMsg: false });
+
+    // Visitor sends a message -> lastSender = visitor, awaitingReply = true
+    await recordVisitorExchange(
+      env,
+      '88101',
+      { message_id: 1, text: '你好，请问在吗？' },
+      { sender: 'visitor' }
+    );
+    const list1 = await listVisitors(env, { filter: 'awaiting' });
+    expect(list1.stats.awaitingReply).toBe(1);
+    expect(list1.items).toHaveLength(1);
+    expect(list1.items[0].userId).toBe('88101');
+    expect(list1.items[0].awaitingReply).toBe(true);
+    expect(list1.items[0].lastSender).toBe('visitor');
+
+    // Admin replies -> lastSender flips to admin, awaitingReply drops to 0 and overview cache refreshes
+    await recordVisitorExchange(
+      env,
+      '88101',
+      { message_id: 2, text: '在的，请讲！' },
+      { sender: 'admin' }
+    );
+    const overviewAfterReply = await getVisitorOverview(env);
+    expect(overviewAfterReply.stats.awaitingReply).toBe(0);
+    const list2 = await listVisitors(env, { filter: 'awaiting' });
+    expect(list2.items).toHaveLength(0);
+
+    // Visitor messages again -> flips back to awaitingReply = true, then banning clears awaitingReply
+    await recordVisitorExchange(
+      env,
+      '88101',
+      { message_id: 3, text: '还有个问题' },
+      { sender: 'visitor' }
+    );
+    const overviewAgain = await getVisitorOverview(env);
+    expect(overviewAgain.stats.awaitingReply).toBe(1);
+
+    await applyVisitorAction(env, '88101', 'ban');
+    const overviewBanned = await getVisitorOverview(env);
+    expect(overviewBanned.stats.awaitingReply).toBe(0);
+
+    // Legacy pre-v2.1 visitors without explicit `last_sender` must NOT retroactively become `awaitingReply`
+    await upsertVisitorProfile(
+      env,
+      { id: 88102, first_name: 'LegacyVisitor' },
+      { incrementMsg: true, lastPreview: '升级前发的消息' }
+    );
+    const legacyDetail = await getVisitorDetail(env, '88102');
+    expect(legacyDetail.lastSender).toBe('');
+    expect(legacyDetail.awaitingReply).toBe(false);
+
+    await upsertVisitorProfile(
+      env,
+      { id: 88103, first_name: 'LegacyReplied' },
+      { incrementMsg: true, lastPreview: '我：已经处理好了' }
+    );
+    const legacyReplied = await getVisitorDetail(env, '88103');
+    expect(legacyReplied.lastSender).toBe('');
+    expect(legacyReplied.awaitingReply).toBe(false);
+
+    // Explicit `mark_read` clears `awaitingReply` without closing the chat, and a new visitor message re-sets it
+    await upsertVisitorProfile(env, { id: 88104, first_name: 'ReadTest' }, { incrementMsg: false });
+    await recordVisitorExchange(env, '88104', { message_id: 21, text: '你好有空吗' }, { sender: 'visitor' });
+    expect((await getVisitorDetail(env, '88104')).awaitingReply).toBe(true);
+    const readDetail = await applyVisitorAction(env, '88104', 'mark_read');
+    expect(readDetail.awaitingReply).toBe(false);
+    expect(readDetail.lastSender).toBe('read');
+    expect(readDetail.isClosed).toBe(false);
+
+    await recordVisitorExchange(env, '88104', { message_id: 22, text: '再问一个问题' }, { sender: 'visitor' });
+    expect((await getVisitorDetail(env, '88104')).awaitingReply).toBe(true);
+
+    // Batch mark-all-read endpoint clears all awaiting visitors at once
+    const batchEnv = { ...env, BOT_TOKEN: '123456:MARK_READ_TOK', ADMIN_IDS: '9001' };
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const adminInit = await signInitData(
+      { user: JSON.stringify({ id: 9001, first_name: 'Owner' }), auth_date: nowSec },
+      batchEnv.BOT_TOKEN
+    );
+    const markAllRes = await worker.fetch(
+      new Request('https://panel.test/api/admin/visitors/mark-all-read', {
+        method: 'POST',
+        headers: { 'X-Telegram-Init-Data': adminInit },
+      }),
+      batchEnv
+    );
+    expect(markAllRes.status).toBe(200);
+    const markAllBody = await markAllRes.json();
+    expect(markAllBody.updatedCount).toBe(1);
+    const overviewAfterMarkAll = await getVisitorOverview(env);
+    expect(overviewAfterMarkAll.stats.awaitingReply).toBe(0);
+    expect(overviewAfterMarkAll.stats.needsAttention).toBe(0);
+
+    // Owner adding an Emoji reaction in Telegram (DM mode) also clears `awaitingReply`
+    await recordVisitorExchange(env, '88104', { message_id: 23, text: '谢谢大佬！' }, { sender: 'visitor', pmMessageId: 23 });
+    expect((await getVisitorDetail(env, '88104')).awaitingReply).toBe(true);
+    await saveDmMessageMap(batchEnv, 9901, '88104', 23);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ ok: true, result: true }), { status: 200 }));
+    try {
+      await handleTelegramUpdate(
+        {
+          message_reaction: {
+            chat: { id: 9001, type: 'private' },
+            message_id: 9901,
+            user: { id: 9001, first_name: 'Owner' },
+            new_reaction: [{ type: 'emoji', emoji: '👍' }],
+          },
+        },
+        batchEnv,
+        'https://panel.test'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    expect((await getVisitorDetail(env, '88104')).awaitingReply).toBe(false);
+  });
+
+  it('isolates temporary statusAutoReply from permanent pmBot.autoReply across coding -> online round-trip', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      TOPIC_MAP: kv,
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      ADMIN_IDS: '9001',
+      SUPERGROUP_ID: '-100777666',
+    };
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const adminInit = await signInitData(
+      { user: JSON.stringify({ id: 9001, first_name: 'Owner' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    const guestInit = await signInitData(
+      { user: JSON.stringify({ id: 9002, first_name: 'Guest' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+
+    // Owner already configured a permanent custom auto-reply `X` in Settings
+    await savePanelConfig(env, {
+      pmBot: {
+        autoReplyEnabled: true,
+        autoReplyText: '自定义常驻回执 X',
+        autoReplyCooldownMinutes: 30,
+      },
+    });
+
+    // Non-admin is forbidden
+    const forbidden = await worker.fetch(
+      new Request('https://panel.test/api/admin/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': guestInit },
+        body: JSON.stringify({ statusTone: 'busy', statusText: '写代码中' }),
+      }),
+      env
+    );
+    expect(forbidden.status).toBe(403);
+
+    // Admin switches to coding preset with animated sticker + temporary status auto-reply
+    const okRes = await worker.fetch(
+      new Request('https://panel.test/api/admin/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+        body: JSON.stringify({
+          statusTone: 'busy',
+          statusText: '写代码中',
+          statusSticker: 'sparkle',
+          statusAutoReplyEnabled: true,
+          statusAutoReplyText: '正在写代码，稍后回复～',
+        }),
+      }),
+      env
+    );
+    expect(okRes.status).toBe(200);
+    const body = await okRes.json();
+    expect(body.config.profile.statusTone).toBe('busy');
+    expect(body.config.profile.statusText).toBe('写代码中');
+    expect(body.config.profile.statusSticker).toBe('sparkle');
+    expect(body.adminConfig.pmBot.statusAutoReplyEnabled).toBe(true);
+    expect(body.adminConfig.pmBot.statusAutoReplyText).toBe('正在写代码，稍后回复～');
+    // Permanent Settings auto-reply `X` must remain untouched
+    expect(body.adminConfig.pmBot.autoReplyEnabled).toBe(true);
+    expect(body.adminConfig.pmBot.autoReplyText).toBe('自定义常驻回执 X');
+    expect(body.config.bot.pmVerificationRequired).toBe(true);
+
+    // Invalid statusSticker is sanitized to '', non-string statusText is ignored, and omitted fields are preserved
+    const badRes = await worker.fetch(
+      new Request('https://panel.test/api/admin/status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+        body: JSON.stringify({ statusSticker: '../evil.png', statusText: { bogus: 1 } }),
+      }),
+      env
+    );
+    const badBody = await badRes.json();
+    expect(badBody.config.profile.statusSticker).toBe('');
+    expect(badBody.config.profile.statusText).toBe('写代码中');
+    expect(badBody.adminConfig.pmBot.statusAutoReplyEnabled).toBe(true);
+    expect(badBody.adminConfig.pmBot.statusAutoReplyText).toBe('正在写代码，稍后回复～');
+    expect(badBody.adminConfig.pmBot.autoReplyText).toBe('自定义常驻回执 X');
+
+    // Verified visitor 40001 messaging while coding receives temporary scene reply
+    await kv.put('verified:40001', 'emoji:v1');
+    await upsertVisitorProfile(env, { id: 40001, first_name: 'Alice' }, { threadId: 61, incrementMsg: false });
+    await kv.put('thread:61', '40001');
+    await kv.put('verified:40002', 'emoji:v1');
+    await upsertVisitorProfile(env, { id: 40002, first_name: 'Bob' }, { threadId: 62, incrementMsg: false });
+    await kv.put('thread:62', '40002');
+
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const method = String(url).split('/').pop();
+      const reqBody = init?.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ method, body: reqBody });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 });
+    });
+
+    try {
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 11,
+            from: { id: 40001, first_name: 'Alice' },
+            chat: { id: 40001, type: 'private' },
+            text: '你好呀',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const reply1 = tgCalls.find((c) => c.method === 'sendMessage' && c.body.chat_id === 40001);
+      expect(reply1?.body?.text).toBe('正在写代码，稍后回复～');
+
+      // Switch back to online preset -> temporary scene reply off, permanent `X` still active & restored
+      const onlineRes = await worker.fetch(
+        new Request('https://panel.test/api/admin/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+          body: JSON.stringify({
+            statusTone: 'online',
+            statusText: '在线营业中',
+            statusSticker: '',
+            statusAutoReplyEnabled: false,
+          }),
+        }),
+        env
+      );
+      const onlineBody = await onlineRes.json();
+      expect(onlineBody.adminConfig.pmBot.statusAutoReplyEnabled).toBe(false);
+      expect(onlineBody.adminConfig.pmBot.autoReplyEnabled).toBe(true);
+      expect(onlineBody.adminConfig.pmBot.autoReplyText).toBe('自定义常驻回执 X');
+
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 12,
+            from: { id: 40002, first_name: 'Bob' },
+            chat: { id: 40002, type: 'private' },
+            text: '现在有空吗？',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      const reply2 = tgCalls.find((c) => c.method === 'sendMessage' && c.body.chat_id === 40002);
+      expect(reply2?.body?.text).toBe('自定义常驻回执 X');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('Zero-command music playlist (PR #28)', () => {
+  it('extracts track metadata, strips audio extensions, and only records public channel links', () => {
+    expect(formatTrackDuration(0)).toBe('');
+    expect(formatTrackDuration(245)).toBe('4:05');
+    expect(formatTrackDuration(3661)).toBe('1:01:01');
+
+    // Bot API 7.0+ forward_origin public channel
+    const fromChannel = extractMusicTrackFromMessage({
+      audio: {
+        file_id: 'CQAC_public_1',
+        file_unique_id: 'uniq_1',
+        title: '晴天',
+        performer: '周杰伦',
+        duration: 269,
+      },
+      forward_origin: {
+        type: 'channel',
+        chat: { id: -100123456, type: 'channel', username: 'suisuiniann', title: 'Rose Music' },
+        message_id: 650,
+      },
+    });
+    expect(fromChannel).toEqual({
+      fileId: 'CQAC_public_1',
+      fileUniqueId: 'uniq_1',
+      title: '晴天',
+      performer: '周杰伦',
+      duration: 269,
+      sourceUrl: 'https://t.me/suisuiniann/650',
+      sourceTitle: 'Rose Music',
+    });
+
+    // Legacy forward_from_chat + fallback to file_name without extension
+    const fromLegacy = extractMusicTrackFromMessage({
+      audio: {
+        file_id: 'CQAC_legacy_2',
+        file_unique_id: 'uniq_2',
+        file_name: '夜曲.flac',
+        duration: 226,
+      },
+      forward_from_chat: { type: 'channel', username: 'rose_fm', title: 'Rose FM' },
+      forward_from_message_id: 88,
+    });
+    expect(fromLegacy.title).toBe('夜曲');
+    expect(fromLegacy.sourceUrl).toBe('https://t.me/rose_fm/88');
+
+    // Private channel (no username) & music bot forward must NOT leak link
+    const fromPrivateChannel = extractMusicTrackFromMessage({
+      audio: { file_id: 'CQAC_priv_3', file_unique_id: 'uniq_3' },
+      forward_origin: {
+        type: 'channel',
+        chat: { id: -100999, type: 'channel', title: 'Private Vault' },
+        message_id: 12,
+      },
+    });
+    expect(fromPrivateChannel.title).toBe('未命名音频');
+    expect(fromPrivateChannel.sourceUrl).toBe('');
+    expect(fromPrivateChannel.sourceTitle).toBe('');
+
+    // Voice note & document are ignored
+    expect(extractMusicTrackFromMessage({ voice: { file_id: 'AwAC_voice' } })).toBeNull();
+    expect(extractMusicTrackFromMessage({ document: { file_id: 'BQAC_doc' } })).toBeNull();
+
+    // Source URL sanitizer blocks private t.me/c/ and non-Telegram URLs
+    expect(normalizeMusicSourceUrl('https://t.me/c/123456/78')).toBe('');
+    expect(normalizeMusicSourceUrl('https://evil.example/song/1')).toBe('');
+    expect(normalizeMusicSourceUrl('https://t.me/suisuiniann/662')).toBe('https://t.me/suisuiniann/662');
+  });
+
+  it('captures admin forwarded audio with dedupe, cap, quick-remove callback, and guards against accidental triggers', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      BOT_USERNAME: 'RoseTestBot',
+      ADMIN_IDS: '99999',
+      TOPIC_MAP: kv,
+    };
+
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url, init) => {
+      const method = String(url).split('/').pop();
+      const body = init?.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ method, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + tgCalls.length } }), {
+        status: 200,
+      });
+    });
+
+    try {
+      // 1. Admin forwards public channel audio in private chat -> captured
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 10,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            audio: {
+              file_id: 'AUDIO_FILE_A',
+              file_unique_id: 'UNIQ_A',
+              title: '七里香',
+              performer: '周杰伦',
+              duration: 299,
+            },
+            forward_origin: {
+              type: 'channel',
+              chat: { id: -1001, type: 'channel', username: 'suisuiniann', title: 'Rose' },
+              message_id: 700,
+            },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+
+      let cfg = await loadPanelConfig(env);
+      expect(cfg.music.tracks).toHaveLength(1);
+      expect(cfg.music.tracks[0].title).toBe('七里香');
+      expect(cfg.music.tracks[0].fileId).toBe('AUDIO_FILE_A');
+      expect(cfg.music.tracks[0].sourceUrl).toBe('https://t.me/suisuiniann/700');
+      const trackAId = cfg.music.tracks[0].id;
+      const receipt = tgCalls.find((c) => c.method === 'sendMessage' && c.body.chat_id === 99999);
+      expect(receipt?.body?.text).toContain('已加入面板歌单');
+      expect(receipt?.body?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data).toBe(`mus:rm:${trackAId}`);
+
+      // 2. Guard: Admin replying to a visitor DM push with audio sends to visitor, NOT playlist
+      await saveDmMessageMap(env, 888, '33333');
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 11,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            reply_to_message: { message_id: 888 },
+            audio: { file_id: 'AUDIO_FOR_VISITOR', file_unique_id: 'UNIQ_V', title: '私发曲' },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      cfg = await loadPanelConfig(env);
+      expect(cfg.music.tracks).toHaveLength(1);
+      expect(tgCalls.some((c) => c.method === 'copyMessage' && c.body.chat_id === 33333)).toBe(true);
+
+      // 3. Guard: Admin voice note, slash-command caption, or active /set session must NOT capture
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 12,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            voice: { file_id: 'VOICE_ONLY', duration: 5 },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 13,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            caption: '/ignoreme',
+            audio: { file_id: 'AUDIO_WITH_CMD', file_unique_id: 'UNIQ_CMD', title: '指令音频' },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      await kv.put('await_badge:99999', '1');
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 14,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            audio: { file_id: 'AUDIO_IN_SET', file_unique_id: 'UNIQ_SET', title: '录入态音频' },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      await kv.delete('await_badge:99999');
+
+      // 4. Guard: Non-admin visitor sending audio never enters playlist
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 15,
+            from: { id: 44444, first_name: 'Guest' },
+            chat: { id: 44444, type: 'private' },
+            audio: { file_id: 'AUDIO_GUEST', file_unique_id: 'UNIQ_G', title: '访客音频' },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+
+      cfg = await loadPanelConfig(env);
+      expect(cfg.music.tracks).toHaveLength(1);
+
+      // 5. Add second track, rename Track A, then re-forward Track A -> deduped & bumped to top while preserving custom title
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 16,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            audio: { file_id: 'AUDIO_FILE_B', file_unique_id: 'UNIQ_B', title: '晴天', performer: '周杰伦', duration: 269 },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      cfg = await loadPanelConfig(env);
+      expect(cfg.music.tracks.map((t) => t.title)).toEqual(['晴天', '七里香']);
+
+      await savePanelConfig(env, {
+        music: {
+          tracks: cfg.music.tracks.map((t) => (t.id === trackAId ? { id: t.id, title: '七里香 (Live)' } : { id: t.id })),
+        },
+      });
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 17,
+            from: { id: 99999, first_name: 'Owner' },
+            chat: { id: 99999, type: 'private' },
+            audio: { file_id: 'AUDIO_FILE_A_NEW', file_unique_id: 'UNIQ_A', title: '七里香', performer: '周杰伦', duration: 299 },
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      cfg = await loadPanelConfig(env);
+      expect(cfg.music.tracks).toHaveLength(2);
+      expect(cfg.music.tracks[0].id).toBe(trackAId);
+      expect(cfg.music.tracks[0].title).toBe('七里香 (Live)');
+      expect(cfg.music.tracks[0].fileId).toBe('AUDIO_FILE_A_NEW');
+      expect(cfg.music.tracks[0].sourceUrl).toBe('https://t.me/suisuiniann/700');
+
+      // 6. Non-admin cannot click mus:rm callback; admin click removes track
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          callback_query: {
+            id: 'cq-guest',
+            from: { id: 44444, first_name: 'Guest' },
+            message: { message_id: 501, chat: { id: 99999, type: 'private' } },
+            data: `mus:rm:${trackAId}`,
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect((await loadPanelConfig(env)).music.tracks).toHaveLength(2);
+
+      await handleTelegramUpdate(
+        {
+          callback_query: {
+            id: 'cq-admin',
+            from: { id: 99999, first_name: 'Owner' },
+            message: { message_id: 501, chat: { id: 99999, type: 'private' } },
+            data: `mus:rm:${trackAId}`,
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      cfg = await loadPanelConfig(env);
+      expect(cfg.music.tracks).toHaveLength(1);
+      expect(cfg.music.tracks[0].title).toBe('晴天');
+      expect(tgCalls.some((c) => c.method === 'editMessageText' && c.body.text.includes('已从面板歌单移出'))).toBe(true);
+
+      // 7. Max cap enforcement (MAX_MUSIC_TRACKS = 20)
+      const bulk = Array.from({ length: MAX_MUSIC_TRACKS + 3 }, (_, idx) => ({
+        id: `trk${String(idx).padStart(5, '0')}`,
+        fileId: `FID_${idx}`,
+        fileUniqueId: `UID_${idx}`,
+        title: `Song ${idx}`,
+      }));
+      const normalized = normalizeMusic(DEFAULT_MUSIC, { tracks: bulk });
+      expect(normalized.tracks).toHaveLength(MAX_MUSIC_TRACKS);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('strips fileId from public/admin configs, preserves server fileId on admin reorder/edit, and blocks forged tracks', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      BOT_USERNAME: 'RoseTestBot',
+      ADMIN_IDS: '99999',
+      TOPIC_MAP: kv,
+    };
+
+    await savePanelConfig(env, {
+      music: {
+        enabled: true,
+        title: '深夜歌单',
+        tracks: [
+          {
+            id: 'songaaa1',
+            fileId: 'SECRET_TG_FID_1',
+            fileUniqueId: 'SECRET_UNIQ_1',
+            title: '第一首',
+            performer: '歌手A',
+            duration: 200,
+            sourceUrl: 'https://t.me/suisuiniann/100',
+            sourceTitle: 'Rose',
+          },
+          {
+            id: 'songbbb2',
+            fileId: 'SECRET_TG_FID_2',
+            fileUniqueId: 'SECRET_UNIQ_2',
+            title: '第二首',
+            performer: '歌手B',
+            duration: 180,
+          },
+        ],
+      },
+    });
+
+    const cfg = await loadPanelConfig(env);
+    const pubGuest = sanitizePublicConfig(cfg, env, false, 'https://panel.test');
+    expect(pubGuest.music.title).toBe('深夜歌单');
+    expect(pubGuest.music.tracks).toHaveLength(2);
+    expect(pubGuest.music.tracks[0].fileId).toBeUndefined();
+    expect(pubGuest.music.tracks[0].fileUniqueId).toBeUndefined();
+
+    const adminSanitized = sanitizeAdminConfig(cfg, env);
+    expect(adminSanitized.music.tracks[0].fileId).toBeUndefined();
+    expect(adminSanitized.music.tracks[0].fileUniqueId).toBeUndefined();
+
+    // Admin reorders, renames, and attempts to inject a forged track + spoofed sourceUrl via PUT /api/admin/config
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const adminInit = await signInitData(
+      { user: JSON.stringify({ id: 99999, first_name: 'Owner' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    const putRes = await worker.fetch(
+      new Request('https://panel.test/api/admin/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+        body: JSON.stringify({
+          music: {
+            enabled: false,
+            title: '我的收藏',
+            tracks: [
+              { id: 'songbbb2', title: '第二首（改名）', performer: '新歌手B' },
+              {
+                id: 'songaaa1',
+                title: '第一首',
+                performer: '歌手A',
+                fileId: 'HIJACKED_FID',
+                sourceUrl: 'https://t.me/evil/999',
+              },
+              { id: 'forged99', fileId: 'STOLEN_FID', title: '伪造歌曲' },
+            ],
+          },
+        }),
+      }),
+      env
+    );
+    expect(putRes.status).toBe(200);
+    const putBody = await putRes.json();
+    expect(putBody.adminConfig.music.tracks.map((t) => t.id)).toEqual(['songbbb2', 'songaaa1']);
+    expect(putBody.adminConfig.music.tracks[0].title).toBe('第二首（改名）');
+    expect(putBody.adminConfig.music.tracks[1].sourceUrl).toBe('https://t.me/suisuiniann/100');
+
+    // Stored server config still holds original fileIds and dropped forged track
+    const persisted = await loadPanelConfig(env);
+    expect(persisted.music.enabled).toBe(false);
+    expect(persisted.music.tracks).toHaveLength(2);
+    expect(persisted.music.tracks[0].fileId).toBe('SECRET_TG_FID_2');
+    expect(persisted.music.tracks[1].fileId).toBe('SECRET_TG_FID_1');
+    expect(persisted.music.tracks[1].sourceUrl).toBe('https://t.me/suisuiniann/100');
+
+    // When disabled, non-admin public config hides tracks completely
+    const hiddenPub = sanitizePublicConfig(persisted, env, false, 'https://panel.test');
+    expect(hiddenPub.music).toEqual({ enabled: false, title: '', tracks: [] });
+  });
+
+  it('delivers audio via POST /api/music/play, falls back to /start song_<id> on 403, enforces limits, and never bypasses PM verification', async () => {
+    const kv = createMemoryKV();
+    const env = {
+      BOT_TOKEN: '123456:TEST_TOKEN',
+      BOT_USERNAME: 'RoseTestBot',
+      ADMIN_IDS: '99999',
+      SUPERGROUP_ID: '-100555666',
+      TOPIC_MAP: kv,
+    };
+
+    await savePanelConfig(env, {
+      music: {
+        enabled: true,
+        title: '最近在听',
+        tracks: [
+          {
+            id: 'play1234',
+            fileId: 'TG_AUDIO_PLAY_1',
+            fileUniqueId: 'UNIQ_PLAY_1',
+            title: '稻香',
+            performer: '周杰伦',
+            duration: 223,
+            sourceUrl: 'https://t.me/suisuiniann/655',
+            sourceTitle: 'Rose',
+          },
+        ],
+      },
+    });
+
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const guestInit = await signInitData(
+      { user: JSON.stringify({ id: 55001, first_name: 'Listener' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    const coldGuestInit = await signInitData(
+      { user: JSON.stringify({ id: 55002, first_name: 'NewVisitor' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    const bannedGuestInit = await signInitData(
+      { user: JSON.stringify({ id: 55003, first_name: 'Banned' }), auth_date: nowSec },
+      env.BOT_TOKEN
+    );
+    await kv.put('banned:55003', '1');
+
+    const tgCalls = [];
+    let sendMode = 'ok';
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url, init) => {
+      if (String(url).includes('api.cas.chat')) {
+        return new Response(JSON.stringify({ ok: false }), { status: 200 });
+      }
+      const method = String(url).split('/').pop();
+      const body = init?.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ method, body });
+      if (method === 'sendAudio') {
+        if (sendMode === '403') {
+          return new Response(
+            JSON.stringify({ ok: false, error_code: 403, description: "Forbidden: bot can't initiate conversation with a user" }),
+            { status: 403 }
+          );
+        }
+        if (sendMode === '400') {
+          return new Response(
+            JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: wrong file identifier' }),
+            { status: 400 }
+          );
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 900 + tgCalls.length } }), {
+        status: 200,
+      });
+    });
+
+    try {
+      // 1. Happy path: POST /api/music/play sends audio with server fileId & channel button
+      const res1 = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': guestInit },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        env
+      );
+      expect(res1.status).toBe(200);
+      const body1 = await res1.json();
+      expect(body1.delivered).toBe(true);
+      const audioCall = tgCalls.find((c) => c.method === 'sendAudio' && c.body.chat_id === 55001);
+      expect(audioCall?.body?.audio).toBe('TG_AUDIO_PLAY_1');
+      expect(audioCall?.body?.reply_markup?.inline_keyboard?.[0]?.[0]?.url).toBe('https://t.me/suisuiniann/655');
+
+      // 2. Cold visitor (403) -> deep-link fallback `/start song_<id>`
+      sendMode = '403';
+      const res403 = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': coldGuestInit },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        env
+      );
+      expect(res403.status).toBe(200);
+      const body403 = await res403.json();
+      expect(body403.delivered).toBe(false);
+      expect(body403.needsDeepLink).toBe(true);
+      expect(body403.deepLink).toBe('https://t.me/RoseTestBot?start=song_play1234');
+
+      // 3. Invalid file_id (400) -> 502 with sourceUrl fallback
+      sendMode = '400';
+      const res400 = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': guestInit },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        env
+      );
+      expect(res400.status).toBe(502);
+      const body400 = await res400.json();
+      expect(body400.sourceUrl).toBe('https://t.me/suisuiniann/655');
+
+      // 4. Banned user rejected with 403
+      sendMode = 'ok';
+      const resBanned = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': bannedGuestInit },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        env
+      );
+      expect(resBanned.status).toBe(403);
+
+      // 5. Cold visitor clicks `/start song_play1234` -> receives audio directly without topic/verification;
+      //    subsequent text message STILL requires normal PM verification
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 21,
+            from: { id: 55002, first_name: 'NewVisitor' },
+            chat: { id: 55002, type: 'private' },
+            text: '/start song_play1234',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls.some((c) => c.method === 'sendAudio' && c.body.chat_id === 55002 && c.body.audio === 'TG_AUDIO_PLAY_1')).toBe(true);
+      expect(tgCalls.some((c) => c.method === 'createForumTopic')).toBe(false);
+      expect(await kv.get('verified:55002')).toBeNull();
+
+      // Missing track via /start song_<missing> replies politely
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 22,
+            from: { id: 55002, first_name: 'NewVisitor' },
+            chat: { id: 55002, type: 'private' },
+            text: '/start song_deadbeef',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls.some((c) => c.method === 'sendMessage' && c.body.text.includes('已从歌单下架'))).toBe(true);
+
+      // Subsequent normal PM from same unverified user still hits verification challenge
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 23,
+            from: { id: 55002, first_name: 'NewVisitor' },
+            chat: { id: 55002, type: 'private' },
+            text: '你好想加个友链',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls.some((c) => c.method === 'createForumTopic')).toBe(false);
+      expect(tgCalls.some((c) => c.method === 'sendMessage' && /验证/.test(c.body.text || ''))).toBe(true);
+
+      // 6. Per-user rate limit (6/min -> 7th returns 429)
+      let rateRes;
+      for (let i = 0; i < 7; i += 1) {
+        rateRes = await sendMusicTrackToUser(env, 'https://panel.test', '55099', 'play1234');
+      }
+      expect(rateRes.ok).toBe(false);
+      expect(rateRes.status).toBe(429);
+      expect(rateRes.rateLimited).toBe(true);
+
+      // 7. Banned user sending `/start song_<id>` receives zero messages
+      tgCalls.length = 0;
+      await handleTelegramUpdate(
+        {
+          message: {
+            message_id: 24,
+            from: { id: 55003, first_name: 'Banned' },
+            chat: { id: 55003, type: 'private' },
+            text: '/start song_play1234',
+          },
+        },
+        env,
+        'https://panel.test'
+      );
+      expect(tgCalls).toHaveLength(0);
+
+      // 8. When music.enabled === false, non-admin gets 404 while admin can still test-play
+      await savePanelConfig(env, { music: { enabled: false } });
+      const adminInit = await signInitData(
+        { user: JSON.stringify({ id: 99999, first_name: 'Owner' }), auth_date: nowSec },
+        env.BOT_TOKEN
+      );
+      const guestDisabledRes = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': guestInit },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        env
+      );
+      expect(guestDisabledRes.status).toBe(404);
+
+      const adminDisabledRes = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        env
+      );
+      expect(adminDisabledRes.status).toBe(200);
+      expect((await adminDisabledRes.json()).delivered).toBe(true);
+
+      // 9. Anonymous preview POST /api/music/play (no initData, DEV_PREVIEW) returns needsDeepLink
+      await savePanelConfig(env, { music: { enabled: true } });
+      const anonEnv = { ...env, BOT_TOKEN: '', DEV_PREVIEW: 'true' };
+      const anonRes = await worker.fetch(
+        new Request('https://panel.test/api/music/play', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'play1234' }),
+        }),
+        anonEnv
+      );
+      expect(anonRes.status).toBe(200);
+      const anonBody = await anonRes.json();
+      expect(anonBody.needsDeepLink).toBe(true);
+      expect(anonBody.deepLink).toBe('https://t.me/RoseTestBot?start=song_play1234');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it.each(['kv', 'd1'])(
+    'preserves concurrent multi-select forwarded songs and songs forwarded while Settings is open [%s]',
+    async (mode) => {
+      const kv = createMemoryKV();
+      const env = {
+        BOT_TOKEN: '123456:TEST_TOKEN',
+        BOT_USERNAME: 'RoseTestBot',
+        ADMIN_IDS: '99999,88888',
+        TOPIC_MAP: kv,
+        ...(mode === 'd1' ? { DB: createD1Shim() } : {}),
+      };
+
+      const tgCalls = [];
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async (url, init) => {
+        const method = String(url).split('/').pop();
+        const body = init?.body ? JSON.parse(init.body) : {};
+        tgCalls.push({ method, body });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 700 + tgCalls.length } }), {
+          status: 200,
+        });
+      });
+
+      try {
+        // P1-2: Multi-select concurrent forward of 3 songs preserves all 3 tracks
+        await Promise.all([
+          handleTelegramUpdate(
+            {
+              message: {
+                message_id: 31,
+                from: { id: 99999, first_name: 'Owner' },
+                chat: { id: 99999, type: 'private' },
+                audio: { file_id: 'CONC_F1', file_unique_id: 'CONC_U1', title: '并发曲1', duration: 180 },
+              },
+            },
+            env,
+            'https://panel.test'
+          ),
+          handleTelegramUpdate(
+            {
+              message: {
+                message_id: 32,
+                from: { id: 99999, first_name: 'Owner' },
+                chat: { id: 99999, type: 'private' },
+                audio: { file_id: 'CONC_F2', file_unique_id: 'CONC_U2', title: '并发曲2', duration: 190 },
+              },
+            },
+            env,
+            'https://panel.test'
+          ),
+          handleTelegramUpdate(
+            {
+              message: {
+                message_id: 33,
+                from: { id: 99999, first_name: 'Owner' },
+                chat: { id: 99999, type: 'private' },
+                audio: { file_id: 'CONC_F3', file_unique_id: 'CONC_U3', title: '并发曲3', duration: 200 },
+              },
+            },
+            env,
+            'https://panel.test'
+          ),
+        ]);
+
+        let cfg = await loadPanelConfig(env);
+        expect(cfg.music.tracks).toHaveLength(3);
+        expect(new Set(cfg.music.tracks.map((t) => t.title))).toEqual(new Set(['并发曲1', '并发曲2', '并发曲3']));
+
+        // P2-1: Co-admin (88888) in DM mode cannot add to owner playlist or click mus:rm
+        tgCalls.length = 0;
+        const firstTrackId = cfg.music.tracks[0].id;
+        await handleTelegramUpdate(
+          {
+            message: {
+              message_id: 34,
+              from: { id: 88888, first_name: 'CoAdmin' },
+              chat: { id: 88888, type: 'private' },
+              audio: { file_id: 'COADMIN_F', file_unique_id: 'COADMIN_U', title: '协管误发' },
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        expect((await loadPanelConfig(env)).music.tracks).toHaveLength(3);
+        expect(tgCalls.some((c) => c.method === 'sendMessage' && c.body.chat_id === 88888 && c.body.text.includes('只有主人'))).toBe(true);
+
+        await handleTelegramUpdate(
+          {
+            callback_query: {
+              id: 'cq-coadmin',
+              from: { id: 88888, first_name: 'CoAdmin' },
+              message: { message_id: 701, chat: { id: 99999, type: 'private' } },
+              data: `mus:rm:${firstTrackId}`,
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        expect((await loadPanelConfig(env)).music.tracks).toHaveLength(3);
+
+        // P2-6: `/add` question step takes priority over audio capture
+        await kv.put(
+          'await_verify_quiz:99999',
+          JSON.stringify({ step: 'question', sticker: { fileId: 'STK_1', format: 'webp' } })
+        );
+        await handleTelegramUpdate(
+          {
+            message: {
+              message_id: 35,
+              from: { id: 99999, first_name: 'Owner' },
+              chat: { id: 99999, type: 'private' },
+              audio: { file_id: 'AUDIO_IN_QUIZ_Q', file_unique_id: 'UNIQ_QUIZ_Q', title: '猜题阶段音频' },
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+        await kv.delete('await_verify_quiz:99999');
+        expect((await loadPanelConfig(env)).music.tracks).toHaveLength(3);
+
+        // P1-1: Admin opens Settings (snapshotAt), forwards Song 4 while Settings is open, then saves:
+        //   (a) unrelated settings with `music.tracks` omitted -> Song 4 preserved
+        //   (b) stale track edit (deleting one old track) with `baseAt: snapshotAt` -> deleted old track gone, Song 4 preserved!
+        const adminSnapshot = sanitizeAdminConfig(await loadPanelConfig(env), env);
+        const snapshotAt = adminSnapshot.music.snapshotAt;
+        // Ensure new track addedAt is strictly greater than snapshotAt
+        await new Promise((r) => setTimeout(r, 10));
+        await handleTelegramUpdate(
+          {
+            message: {
+              message_id: 36,
+              from: { id: 99999, first_name: 'Owner' },
+              chat: { id: 99999, type: 'private' },
+              audio: { file_id: 'LATE_F4', file_unique_id: 'LATE_U4', title: '设置期间新转的歌', duration: 210 },
+            },
+          },
+          env,
+          'https://panel.test'
+        );
+
+        const nowSec = String(Math.floor(Date.now() / 1000));
+        const adminInit = await signInitData(
+          { user: JSON.stringify({ id: 99999, first_name: 'Owner' }), auth_date: nowSec },
+          env.BOT_TOKEN
+        );
+
+        // (a) Save unrelated profile edit (tracks omitted from music)
+        const resA = await worker.fetch(
+          new Request('https://panel.test/api/admin/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+            body: JSON.stringify({
+              profile: { tagline: '更新简介不丢歌' },
+              music: { enabled: true, title: '我的音乐角' },
+            }),
+          }),
+          env
+        );
+        expect(resA.status).toBe(200);
+        cfg = await loadPanelConfig(env);
+        expect(cfg.music.tracks).toHaveLength(4);
+        expect(cfg.music.tracks[0].title).toBe('设置期间新转的歌');
+
+        // (b) Save stale track list (removing 1 old track from original 3) with `baseAt: snapshotAt`
+        const keptTwoOld = adminSnapshot.music.tracks.slice(0, 2).map((t) => ({
+          id: t.id,
+          title: t.title,
+          performer: t.performer,
+        }));
+        const resB = await worker.fetch(
+          new Request('https://panel.test/api/admin/config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+            body: JSON.stringify({
+              music: {
+                enabled: true,
+                title: '我的音乐角',
+                baseAt: snapshotAt,
+                tracks: keptTwoOld,
+              },
+            }),
+          }),
+          env
+        );
+        expect(resB.status).toBe(200);
+        cfg = await loadPanelConfig(env);
+        expect(cfg.music.tracks).toHaveLength(3);
+        expect(cfg.music.tracks[0].title).toBe('设置期间新转的歌');
+        expect(cfg.music.tracks.slice(1).map((t) => t.id)).toEqual(keptTwoOld.map((t) => t.id));
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    }
+  );
 });

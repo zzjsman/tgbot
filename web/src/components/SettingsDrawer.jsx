@@ -5,13 +5,13 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   Database,
   ExternalLink,
   GitFork,
   Globe,
-  Link2,
   Lock,
+  Music2,
+  Palette,
   Plus,
   RefreshCw,
   Rocket,
@@ -26,19 +26,44 @@ import {
   KEYWORD_PRESET_GROUPS,
   addBlockedKeywordGroup,
   hasBlockedKeyword,
+  removeBlockedKeywordGroup,
   toggleBlockedKeyword,
 } from '../lib/keywordPresets.js';
-import { buildSourceLink, confirmDialog, copyText, haptic, openExternalUrl } from '../lib/telegram.js';
+import { confirmDialog, haptic, openExternalUrl } from '../lib/telegram.js';
+import {
+  DOCK_STYLES,
+  THEME_PRESETS,
+  getDockStyleMeta,
+  getThemePresetMeta,
+  normalizeDockStyle,
+  normalizeThemePreset,
+} from '../lib/themes.js';
+import {
+  STATUS_STICKERS,
+  STATUS_TONE_OPTIONS,
+  getStatusStickerUrl,
+  normalizeStatusSticker,
+  normalizeStatusTone,
+} from '../lib/statusPresets.js';
 import { TgStickerMedia, TicketEmblem } from './Emblems.jsx';
 import {
   CHANGELOG_URL,
   FEEDBACK_URL,
-  HIDE_STAR_STRIP_STORAGE_KEY,
   REPO_URL,
   StarSupportBanner,
 } from './WhatsNewModal.jsx';
 
 const DEFAULT_NAV_ORDER = ['profile', 'sites', 'probe', 'visitors', 'leaderboard'];
+
+function formatTrackDuration(seconds = 0) {
+  const total = Math.round(Number(seconds) || 0);
+  if (!Number.isFinite(total) || total <= 0) return '';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
 
 function normalizeNavOrderDraft(raw) {
   const list = Array.isArray(raw) ? raw : [];
@@ -97,6 +122,7 @@ export default function SettingsDrawer({
   botInfo = null,
   shareUrl = '',
   appVersion = '',
+  onPreviewAppearance,
   onOpenWhatsNew,
   onClose,
   onSaved,
@@ -113,13 +139,6 @@ export default function SettingsDrawer({
   const [alertNodes, setAlertNodes] = useState([]);
   const [loadingAlertNodes, setLoadingAlertNodes] = useState(false);
   const [sendingAlertTest, setSendingAlertTest] = useState(false);
-  const [hideStarStrip, setHideStarStrip] = useState(() => {
-    try {
-      return localStorage.getItem(HIDE_STAR_STRIP_STORAGE_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
 
   // Version check (Scheme A) & optional Fork 1-click sync (Scheme B)
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -128,6 +147,20 @@ export default function SettingsDrawer({
   const [syncResult, setSyncResult] = useState(null);
   const [forkCardOpen, setForkCardOpen] = useState(() => Boolean(adminConfig?.updater?.forkRepo?.trim()));
   const [forkAdvancedOpen, setForkAdvancedOpen] = useState(false);
+  const [modesAdvancedOpen, setModesAdvancedOpen] = useState(false);
+  const [welcomeAdvancedOpen, setWelcomeAdvancedOpen] = useState(false);
+  const [profilePanels, setProfilePanels] = useState({
+    appearance: false,
+    emblem: false,
+    music: false,
+    ticket: false,
+    splash: false,
+    nav: false,
+  });
+  const toggleProfilePanel = (key) => {
+    haptic('light');
+    setProfilePanels((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   useEffect(() => {
     if (updateInfo?.hasUpdate) setForkCardOpen(true);
@@ -183,6 +216,11 @@ export default function SettingsDrawer({
   const [migratingStorage, setMigratingStorage] = useState(false);
   const [migrationFeedback, setMigrationFeedback] = useState(null);
   const mountedRef = React.useRef(true);
+  const settingsBodyRef = React.useRef(null);
+
+  useEffect(() => {
+    settingsBodyRef.current?.scrollTo?.({ top: 0 });
+  }, [section]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -648,6 +686,55 @@ export default function SettingsDrawer({
     }));
   };
 
+  const updateMusicField = (key, val) => {
+    setDraft((prev) => ({
+      ...prev,
+      music: {
+        enabled: true,
+        title: '最近在听',
+        tracks: [],
+        ...(prev.music || {}),
+        [key]: val,
+      },
+    }));
+  };
+
+  const handleUpdateMusicTrack = (idx, key, val) => {
+    setDraft((prev) => {
+      const curr = prev.music || { enabled: true, title: '最近在听', tracks: [] };
+      const nextTracks = [...(curr.tracks || [])];
+      if (!nextTracks[idx]) return prev;
+      nextTracks[idx] = { ...nextTracks[idx], [key]: val };
+      return { ...prev, music: { ...curr, tracks: nextTracks } };
+    });
+  };
+
+  const handleMoveMusicTrack = (idx, delta) => {
+    haptic('light');
+    setDraft((prev) => {
+      const curr = prev.music || { enabled: true, title: '最近在听', tracks: [] };
+      const tracks = [...(curr.tracks || [])];
+      const target = idx + delta;
+      if (target < 0 || target >= tracks.length) return prev;
+      [tracks[idx], tracks[target]] = [tracks[target], tracks[idx]];
+      return { ...prev, music: { ...curr, tracks } };
+    });
+  };
+
+  const handleRemoveMusicTrack = (idx) => {
+    haptic('light');
+    setDraft((prev) => {
+      const curr = prev.music || { enabled: true, title: '最近在听', tracks: [] };
+      return {
+        ...prev,
+        music: {
+          ...curr,
+          tracks: (curr.tracks || []).filter((_, i) => i !== idx),
+        },
+      };
+    });
+  };
+
   const handleTestProbe = async () => {
     try {
       setTestingProbe(true);
@@ -676,9 +763,22 @@ export default function SettingsDrawer({
   const handleSave = async () => {
     try {
       setSaving(true);
+      const payload = structuredClone(draft);
+      const tracksChanged =
+        JSON.stringify(draft.music?.tracks || []) !== JSON.stringify(adminConfig?.music?.tracks || []);
+      if (payload.music) {
+        const snapshotAt = Number(adminConfig?.music?.snapshotAt || 0);
+        delete payload.music.snapshotAt;
+        if (tracksChanged) {
+          if (snapshotAt > 0) payload.music.baseAt = snapshotAt;
+        } else {
+          // Omit untouched track snapshot so songs forwarded while Settings was open are never overwritten.
+          delete payload.music.tracks;
+        }
+      }
       const res = await apiRequest('/api/admin/config', {
         method: 'PUT',
-        body: draft,
+        body: payload,
       });
       onToast('✅ 面板配置已实时生效');
       onSaved(res);
@@ -702,663 +802,1007 @@ export default function SettingsDrawer({
 
   return (
     <div className="sheet-backdrop" onClick={handleRequestClose}>
-      <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-handle" />
-        <div className="sheet-header">
-          <div className="sheet-title">面板可视化设置</div>
-          <button className="icon-btn" onClick={handleRequestClose}>
-            <X size={16} />
-          </button>
-        </div>
-
-        <div className="chip-row">
-          {[
-            { id: 'profile', label: '名片与徽章' },
-            { id: 'sites', label: '个人小站' },
-            { id: 'probe', label: '节点探针' },
-            { id: 'modes', label: '防骚扰验证' },
-            { id: 'welcome', label: '欢迎与回复' },
-            { id: 'update', label: '版本更新', badge: Boolean(updateInfo?.hasUpdate) },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              className={`chip ${section === tab.id ? 'active' : ''}`}
-              style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5 }}
-              onClick={() => setSection(tab.id)}
-            >
-              {tab.label}
-              {tab.badge && (
-                <span
-                  aria-label="有新版本"
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: '50%',
-                    background: 'var(--accent)',
-                    display: 'inline-block',
-                  }}
-                />
-              )}
+      <div className="sheet-panel settings-sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="settings-sheet-head">
+          <div className="sheet-handle" />
+          <div className="sheet-header">
+            <div className="sheet-title">面板可视化设置</div>
+            <button className="icon-btn" onClick={handleRequestClose}>
+              <X size={16} />
             </button>
-          ))}
+          </div>
+
+          <div className="chip-row" style={{ marginBottom: 0 }}>
+            {[
+              { id: 'profile', label: '名片与徽章' },
+              { id: 'sites', label: '个人小站' },
+              { id: 'probe', label: '节点探针' },
+              { id: 'modes', label: '防骚扰验证' },
+              { id: 'welcome', label: '欢迎与回复' },
+              { id: 'update', label: '版本更新', badge: Boolean(updateInfo?.hasUpdate) },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                className={`chip ${section === tab.id ? 'active' : ''}`}
+                style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                onClick={() => {
+                  if (section === tab.id) {
+                    haptic('light');
+                    settingsBodyRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
+                  } else {
+                    setSection(tab.id);
+                  }
+                }}
+              >
+                {tab.label}
+                {tab.badge && (
+                  <span
+                    aria-label="有新版本"
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      background: 'var(--accent)',
+                      display: 'inline-block',
+                    }}
+                  />
+                )}
+              </button>
+            ))}
+          </div>
         </div>
 
+        <div className="settings-sheet-body" ref={settingsBodyRef}>
         {/* Section 1: Profile & Ticket Emblem (TG Stickers / Custom Emojis!) */}
-        {section === 'profile' && (
-          <>
-            {/* Ticket Stub Emblem Picker Card */}
-            <div className="card">
-              <div className="card-header" style={{ marginBottom: 10 }}>
-                <span className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkles size={15} color="var(--accent)" /> 名片主徽章（支持 TG 贴纸 / 收藏表情）
-                </span>
-              </div>
+        {section === 'profile' && (() => {
+          const themePreset = normalizeThemePreset(draft.ui?.themePreset);
+          const dockStyle = normalizeDockStyle(draft.ui?.dockStyle);
+          const themeMeta = getThemePresetMeta(themePreset);
+          const dockMeta = getDockStyleMeta(dockStyle);
+          const updateAppearance = (patch) => {
+            haptic('light');
+            const nextThemePreset = normalizeThemePreset(patch.themePreset ?? themePreset);
+            const nextDockStyle = normalizeDockStyle(patch.dockStyle ?? dockStyle);
+            setDraft((prev) => ({
+              ...prev,
+              ui: {
+                ...(prev.ui || {}),
+                themePreset: nextThemePreset,
+                dockStyle: nextDockStyle,
+              },
+            }));
+            onPreviewAppearance?.({ themePreset: nextThemePreset, dockStyle: nextDockStyle });
+          };
+          const emblemModeLabel =
+            emblem.type === 'tg_sticker' ? 'TG 贴纸' : emblem.type === 'url' ? '图片链接' : '内置玫瑰';
+          const musicDraft = draft.music || { enabled: true, title: '最近在听', tracks: [] };
+          const musicTrackList = Array.isArray(musicDraft.tracks) ? musicDraft.tracks : [];
+          const musicBadgeLabel =
+            musicDraft.enabled === false
+              ? `已隐藏${musicTrackList.length ? ` · ${musicTrackList.length} 首` : ''}`
+              : musicTrackList.length > 0
+                ? `${musicTrackList.length} 首`
+                : '转发音频即可添加';
+          const splashStyle = draft.profile?.splash?.style || 'emblem';
+          const splashStyleLabel =
+            splashStyle === 'emoji' ? '表情跳动' : splashStyle === 'skeleton' ? '骨架屏' : '徽章呼吸';
+          const enableCheckin = Boolean(draft.community?.enableCheckin);
+          const fullOrder = normalizeNavOrderDraft(draft.ui?.navOrder);
+          const visibleOrder = fullOrder.filter((id) => id !== 'leaderboard' || enableCheckin);
+          const navMeta = {
+            profile: { label: enableCheckin ? '票根' : '名片', note: '' },
+            sites: { label: '小站', note: '' },
+            probe: {
+              label: '探针',
+              note:
+                draft.probe?.visibility === 'private'
+                  ? '仅自己可见'
+                  : !draft.probe?.url && !draft.probe?.demoMode
+                    ? '未配置'
+                    : '',
+            },
+            visitors: { label: '访客', note: '仅站长' },
+            leaderboard: { label: '榜单', note: '群签到访客可见' },
+          };
+          const defaultNavLabel = navMeta[visibleOrder[0]]?.label || '名片';
+          const moveNavItem = (idx, delta) => {
+            const targetIdx = idx + delta;
+            if (targetIdx < 0 || targetIdx >= visibleOrder.length) return;
+            const nextVisible = [...visibleOrder];
+            [nextVisible[idx], nextVisible[targetIdx]] = [nextVisible[targetIdx], nextVisible[idx]];
+            const hidden = fullOrder.filter((id) => !nextVisible.includes(id));
+            const nextFull = [...nextVisible, ...hidden];
+            setDraft((prev) => ({
+              ...prev,
+              ui: { ...(prev.ui || {}), navOrder: nextFull },
+            }));
+            haptic('light');
+          };
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12 }}>
-                <div
-                  style={{
-                    width: 72,
-                    height: 72,
-                    borderRadius: 18,
-                    background: 'var(--bg-subtle)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                  }}
-                >
-                  <TicketEmblem emblem={emblem} size={60} />
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {[
-                    { id: 'builtin', label: '内置玫瑰' },
-                    { id: 'tg_sticker', label: 'TG 贴纸·表情' },
-                    { id: 'url', label: '图片链接' },
-                  ].map((mode) => (
-                    <button
-                      key={mode.id}
-                      type="button"
-                      className={`pill ${emblem.type === mode.id ? 'rose' : ''}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => updateEmblem({ type: mode.id })}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {emblem.type === 'builtin' && (
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
-                  {[
-                    { id: 'owner', label: '玫瑰花瓣' },
-                    { id: 'bottle', label: '水晶药水瓶' },
-                    { id: 'crown', label: '星辰皇冠' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`sticker-cell ${emblem.variant === opt.id ? 'selected' : ''}`}
-                      onClick={() => updateEmblem({ type: 'builtin', variant: opt.id })}
-                    >
-                      <TicketEmblem emblem={{ type: 'builtin', variant: opt.id }} size={44} />
-                      <span style={{ fontSize: 11, marginTop: 4 }}>{opt.label}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {emblem.type === 'url' && (
-                <div className="field" style={{ marginBottom: 0 }}>
-                  <label className="field-label">透明底 PNG / WebP / GIF 图片链接</label>
-                  <input
-                    className="input"
-                    value={emblem.url || ''}
-                    onChange={(e) => updateEmblem({ type: 'url', url: e.target.value })}
-                    placeholder="https://example.com/badge.webp"
-                  />
-                </div>
-              )}
-
-              {emblem.type === 'tg_sticker' && (
-                <div>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--accent)',
-                      background: 'var(--accent-soft)',
-                      borderRadius: 12,
-                      padding: '8px 10px',
-                      marginBottom: 10,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    💡 <b>最快捷方式</b>：直接私聊机器人发 <code>/set</code>，再发任意一张贴纸、收藏的 TG 自定义表情或贴纸包链接即可秒设！也可在下方贴贴纸包链接挑选：
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
-                    <input
-                      className="input"
-                      value={packInput}
-                      onChange={(e) => setPackInput(e.target.value)}
-                      placeholder="粘贴 t.me/addstickers/... 或 addemoji/..."
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-soft"
-                      style={{ flexShrink: 0 }}
-                      disabled={loadingPack}
-                      onClick={handleFetchStickerPack}
-                    >
-                      {loadingPack ? <RefreshCw size={14} className="spin" /> : '拉取'}
-                    </button>
-                  </div>
-
-                  {loadedPack?.stickers?.length > 0 && (
-                    <div style={{ marginBottom: 12 }}>
-                      <div className="field-label">
-                        「{loadedPack.title}」点击选用（支持静态 / 动态）
-                      </div>
-                      <div className="sticker-grid">
-                        {loadedPack.stickers.map((st) => (
-                          <button
-                            key={st.fileId}
-                            type="button"
-                            className={`sticker-cell ${emblem.fileId === st.fileId ? 'selected' : ''}`}
-                            onClick={() => handleSelectSticker(st)}
-                          >
-                            <TgStickerMedia
-                              fileId={st.thumbFileId || st.fileId}
-                              format={st.thumbFileId ? 'webp' : st.format}
-                              emoji={st.emoji}
-                              size={42}
-                              previewOnly
-                            />
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {emblem.savedStickers?.length > 0 && (
-                    <div>
-                      <div className="field-label">我的收藏徽章库（点击切换）</div>
-                      <div className="sticker-grid">
-                        {emblem.savedStickers.map((st) => (
-                          <button
-                            key={st.fileId}
-                            type="button"
-                            className={`sticker-cell ${emblem.fileId === st.fileId ? 'selected' : ''}`}
-                            onClick={() => handleSelectSticker(st)}
-                          >
-                            <TgStickerMedia
-                              fileId={st.thumbFileId || st.fileId}
-                              format={st.thumbFileId ? 'webp' : st.format}
-                              emoji={st.emoji}
-                              size={42}
-                              previewOnly
-                            />
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="card">
-              <div className="field">
-                <label className="field-label">显示昵称（顶栏标题）</label>
-                <input
-                  className="input"
-                  value={draft.profile.displayName}
-                  onChange={(e) => updateField('profile', 'displayName', e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">Bot / 个人账号标识（名片主标题，留空则显示昵称）</label>
-                <input
-                  className="input"
-                  value={draft.profile.handle}
-                  onChange={(e) => updateField('profile', 'handle', e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">当前状态文案</label>
-                <input
-                  className="input"
-                  value={draft.profile.statusText}
-                  onChange={(e) => updateField('profile', 'statusText', e.target.value)}
-                  placeholder="例如：在线营业中 / 摸鱼中 / 勿扰"
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">个人简介</label>
-                <textarea
-                  className="textarea"
-                  value={draft.profile.tagline}
-                  onChange={(e) => updateField('profile', 'tagline', e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">名片头像来源（站长与访客看到一致，不暴露数字 UID）</label>
-                <select
-                  className="input"
-                  value={draft.profile.avatarMode || (draft.profile.avatarUrl ? 'custom' : 'bot')}
-                  onChange={(e) => updateField('profile', 'avatarMode', e.target.value)}
-                >
-                  <option value="bot">🤖 自动同步机器人头像（默认推荐，隐藏私人主号）</option>
-                  <option value="owner">👤 自动同步站长本人 TG 头像（服务端隐匿代理）</option>
-                  <option value="custom">🖼️ 自定义头像图片链接</option>
-                </select>
-              </div>
-              {(draft.profile.avatarMode === 'custom' || (!draft.profile.avatarMode && draft.profile.avatarUrl)) && (
+          return (
+            <>
+              {/* Core Profile Card (always expanded — most frequently edited) */}
+              <div className="card">
                 <div className="field">
-                  <label className="field-label">自定义头像图片链接（支持 https:// 图床直链）</label>
+                  <label className="field-label">显示昵称（顶栏标题）</label>
                   <input
                     className="input"
-                    value={draft.profile.avatarUrl}
-                    onChange={(e) => updateField('profile', 'avatarUrl', e.target.value)}
-                    placeholder="https://..."
-                  />
-                </div>
-              )}
-              <div className="field">
-                <label className="field-label">置顶公告（留空则隐藏）</label>
-                <input
-                  className="input"
-                  value={draft.profile.notice}
-                  onChange={(e) => updateField('profile', 'notice', e.target.value)}
-                  placeholder="可选：向访客展示一条置顶公告"
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">个人标签（可选，逗号或空格分隔）</label>
-                <input
-                  className="input"
-                  value={draft.profile.tags || ''}
-                  onChange={(e) => updateField('profile', 'tags', e.target.value)}
-                  placeholder="例如：VPS 折腾, 自托管, 开源, ACG"
-                />
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <div className="field">
-                  <label className="field-label">右侧票根顶部小标（留空隐藏）</label>
-                  <input
-                    className="input"
-                    value={draft.profile.ownerTag ?? ''}
-                    onChange={(e) => updateField('profile', 'ownerTag', e.target.value)}
-                    placeholder="例如：个人名片"
+                    value={draft.profile.displayName}
+                    onChange={(e) => updateField('profile', 'displayName', e.target.value)}
                   />
                 </div>
                 <div className="field">
-                  <label className="field-label">右侧票根主头衔（留空隐藏）</label>
+                  <label className="field-label">Bot / 个人账号标识（名片主标题，留空则显示昵称）</label>
                   <input
                     className="input"
-                    value={draft.profile.badgeTitle ?? ''}
-                    onChange={(e) => updateField('profile', 'badgeTitle', e.target.value)}
-                    placeholder="例如：站长 · Owner"
+                    value={draft.profile.handle}
+                    onChange={(e) => updateField('profile', 'handle', e.target.value)}
                   />
                 </div>
-              </div>
-              <div className="field">
-                <label className="field-label">右侧票根副标（留空隐藏）</label>
-                <input
-                  className="input"
-                  value={draft.profile.joinedText ?? ''}
-                  onChange={(e) => updateField('profile', 'joinedText', e.target.value)}
-                  placeholder="可选：留空则不显示，也可填写城市或个性短句"
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">下方说明卡标题（如「来信礼仪」「关于我」）</label>
-                <input
-                  className="input"
-                  value={draft.profile.noteTitle ?? '来信礼仪'}
-                  onChange={(e) => updateField('profile', 'noteTitle', e.target.value)}
-                  placeholder="来信礼仪"
-                />
-              </div>
-              <div className="field">
-                <label className="field-label">下方说明卡内容（每行一条，全部留空则隐藏）</label>
-                <textarea
-                  className="textarea"
-                  value={draft.profile.noteLines ?? ''}
-                  onChange={(e) => updateField('profile', 'noteLines', e.target.value)}
-                  placeholder="例如：初次私聊请直接说明来意，不用只发「在吗」"
-                />
-              </div>
-
-              <div
-                style={{
-                  marginTop: 12,
-                  paddingTop: 12,
-                  borderTop: '1px solid var(--border)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>在名片上公开显示本月访客数</div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.5 }}>
-                    只统计通过 Telegram 打开名片的访客，每人每月计一次，不含你自己。
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={Boolean(draft.profile.showVisitCounter)}
-                  className={`switch ${draft.profile.showVisitCounter ? 'on' : ''}`}
-                  onClick={() => updateField('profile', 'showVisitCounter', !draft.profile.showVisitCounter)}
-                >
-                  <span className="switch-knob" />
-                </button>
-              </div>
-
-              <div
-                style={{
-                  marginTop: 12,
-                  paddingTop: 12,
-                  borderTop: '1px solid var(--border)',
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>在名片底部显示 RosePanel 署名</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.5 }}>
-                      署名能帮助更多人发现 RosePanel，感谢你的支持 🌹
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={draft.profile.showPoweredBy !== false}
-                    className={`switch ${draft.profile.showPoweredBy !== false ? 'on' : ''}`}
-                    onClick={() => updateField('profile', 'showPoweredBy', !(draft.profile.showPoweredBy !== false))}
-                  >
-                    <span className="switch-knob" />
-                  </button>
-                </div>
-
-                {draft.profile.showPoweredBy !== false && (
-                  <div className="powered-by-preview">
-                    <span className="powered-by-preview-text">
-                      {BRAND_SIGNATURE} · <span className="card-powered-by-cta">想要同款？</span>
-                    </span>
-                    <span className="powered-by-preview-badge">访客可见</span>
-                  </div>
-                )}
-              </div>
-
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                <div className="field-label" style={{ marginBottom: 8 }}>
-                  开屏加载页风格（新访客首次打开 0ms 即显）
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                  {[
-                    { id: 'emblem', label: '✨ 徽章呼吸' },
-                    { id: 'emoji', label: '🌹 表情跳动' },
-                    { id: 'skeleton', label: '🪄 卡片骨架屏' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`pill ${(draft.profile?.splash?.style || 'emblem') === opt.id ? 'rose' : ''}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => updateSplash({ style: opt.id })}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  {(draft.profile?.splash?.style || 'emblem') === 'emoji' && (
-                    <input
-                      className="input"
-                      style={{ width: 64, textAlign: 'center' }}
-                      value={draft.profile?.splash?.emoji ?? '🌹'}
-                      onChange={(e) => updateSplash({ emoji: e.target.value })}
-                      placeholder="🌹"
-                    />
-                  )}
+                <div className="field">
+                  <label className="field-label">当前状态文案（点名片页状态胶囊也可一键切场景）</label>
                   <input
                     className="input"
-                    value={draft.profile?.splash?.text ?? '正在打开个人面板…'}
-                    onChange={(e) => updateSplash({ text: e.target.value })}
-                    placeholder="加载提示文案，如：正在打开个人面板…"
+                    maxLength={48}
+                    value={draft.profile.statusText}
+                    onChange={(e) => updateField('profile', 'statusText', e.target.value)}
+                    placeholder="例如：在线营业中 / 写代码中 / 度假中"
                   />
-                </div>
-              </div>
-
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <span className="field-label" style={{ margin: 0 }}>社交与联系方式</span>
-                  <button className="btn btn-soft btn-sm" onClick={handleAddSocial}>
-                    <Plus size={13} /> 添加
-                  </button>
-                </div>
-                {(draft.profile.socials || []).map((soc, idx) => (
-                  <div
-                    key={soc.id || idx}
-                    style={{
-                      background: 'var(--bg-subtle)',
-                      borderRadius: 14,
-                      padding: 10,
-                      marginBottom: 8,
-                    }}
-                  >
-                    <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
-                      <input
-                        className="input"
-                        style={{ background: 'var(--bg-elevated)' }}
-                        value={soc.label}
-                        placeholder="名称"
-                        onChange={(e) => handleUpdateSocial(idx, 'label', e.target.value)}
-                      />
-                      <button className="icon-btn" onClick={() => handleRemoveSocial(idx)}>
-                        <Trash2 size={14} color="var(--red)" />
-                      </button>
-                    </div>
-                    <input
-                      className="input"
-                      style={{ background: 'var(--bg-elevated)', marginBottom: 6 }}
-                      value={soc.value}
-                      placeholder="展示文字"
-                      onChange={(e) => handleUpdateSocial(idx, 'value', e.target.value)}
-                    />
-                    <input
-                      className="input"
-                      style={{ background: 'var(--bg-elevated)' }}
-                      value={soc.url}
-                      placeholder="跳转 URL（留空则点击复制）"
-                      onChange={(e) => handleUpdateSocial(idx, 'url', e.target.value)}
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Navigation Order Card */}
-            {(() => {
-              const enableCheckin = Boolean(draft.community?.enableCheckin);
-              const fullOrder = normalizeNavOrderDraft(draft.ui?.navOrder);
-              const visibleOrder = fullOrder.filter((id) => id !== 'leaderboard' || enableCheckin);
-              const navMeta = {
-                profile: { label: enableCheckin ? '票根' : '名片', note: '' },
-                sites: { label: '小站', note: '' },
-                probe: {
-                  label: '探针',
-                  note:
-                    draft.probe?.visibility === 'private'
-                      ? '仅自己可见'
-                      : !draft.probe?.url && !draft.probe?.demoMode
-                        ? '未配置'
-                        : '',
-                },
-                visitors: { label: '访客', note: '仅站长' },
-                leaderboard: { label: '榜单', note: '群签到访客可见' },
-              };
-              const moveNavItem = (idx, delta) => {
-                const targetIdx = idx + delta;
-                if (targetIdx < 0 || targetIdx >= visibleOrder.length) return;
-                const nextVisible = [...visibleOrder];
-                [nextVisible[idx], nextVisible[targetIdx]] = [nextVisible[targetIdx], nextVisible[idx]];
-                const hidden = fullOrder.filter((id) => !nextVisible.includes(id));
-                const nextFull = [...nextVisible, ...hidden];
-                setDraft((prev) => ({
-                  ...prev,
-                  ui: { ...(prev.ui || {}), navOrder: nextFull },
-                }));
-                haptic('light');
-              };
-
-              return (
-                <div className="card">
-                  <div className="card-header" style={{ marginBottom: 4 }}>
-                    <span className="card-title">🧭 导航顺序</span>
-                  </div>
-                  <div className="row-desc wrap" style={{ marginBottom: 10 }}>
-                    第一个是打开面板时的默认页；访客看不到的页面会自动跳过
-                  </div>
-                  <div className="nav-order-list">
-                    {visibleOrder.map((id, idx) => {
-                      const info = navMeta[id] || { label: id, note: '' };
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                    {STATUS_TONE_OPTIONS.map((opt) => {
+                      const activeTone = normalizeStatusTone(draft.profile.statusTone) === opt.id;
                       return (
-                        <div className="nav-order-row" key={id}>
-                          <div className="nav-order-left">
-                            <span className="nav-order-idx">{idx + 1}</span>
-                            <span className="nav-order-label">{info.label}</span>
-                            {idx === 0 && (
-                              <span className="pill rose" style={{ padding: '2px 7px', fontSize: 10 }}>
-                                默认页
-                              </span>
-                            )}
-                            {info.note && (
-                              <span className="pill" style={{ padding: '2px 7px', fontSize: 10 }}>
-                                {info.note}
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              disabled={idx === 0}
-                              title="上移"
-                              aria-label={`上移 ${info.label}`}
-                              onClick={() => moveNavItem(idx, -1)}
-                            >
-                              <ArrowUp size={13} />
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              disabled={idx === visibleOrder.length - 1}
-                              title="下移"
-                              aria-label={`下移 ${info.label}`}
-                              onClick={() => moveNavItem(idx, 1)}
-                            >
-                              <ArrowDown size={13} />
-                            </button>
-                          </div>
-                        </div>
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`pill ${activeTone ? opt.dotClass : ''}`}
+                          style={{ cursor: 'pointer', fontSize: 11 }}
+                          onClick={() => {
+                            haptic('light');
+                            updateField('profile', 'statusTone', opt.id);
+                          }}
+                        >
+                          <span className="dot" />
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="status-sticker-strip" style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className={`status-sticker-opt ${!normalizeStatusSticker(draft.profile.statusSticker) ? 'selected' : ''}`}
+                      onClick={() => {
+                        haptic('light');
+                        updateField('profile', 'statusSticker', '');
+                      }}
+                    >
+                      <span className="dot" style={{ color: 'var(--accent)' }} />
+                      <span>圆点</span>
+                    </button>
+                    {STATUS_STICKERS.map((st) => {
+                      const activeSt = normalizeStatusSticker(draft.profile.statusSticker) === st.id;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          className={`status-sticker-opt ${activeSt ? 'selected' : ''}`}
+                          title={st.label}
+                          onClick={() => {
+                            haptic('light');
+                            updateField('profile', 'statusSticker', st.id);
+                          }}
+                        >
+                          <img src={getStatusStickerUrl(st.id)} alt={st.label} className="status-sticker-icon lg" />
+                        </button>
                       );
                     })}
                   </div>
                 </div>
-              );
-            })()}
+                <div className="field">
+                  <label className="field-label">个人简介</label>
+                  <textarea
+                    className="textarea"
+                    value={draft.profile.tagline}
+                    onChange={(e) => updateField('profile', 'tagline', e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">名片头像来源（站长与访客看到一致，不暴露数字 UID）</label>
+                  <select
+                    className="input"
+                    value={draft.profile.avatarMode || (draft.profile.avatarUrl ? 'custom' : 'bot')}
+                    onChange={(e) => updateField('profile', 'avatarMode', e.target.value)}
+                  >
+                    <option value="bot">🤖 自动同步机器人头像（默认推荐，隐藏私人主号）</option>
+                    <option value="owner">👤 自动同步站长本人 TG 头像（服务端隐匿代理）</option>
+                    <option value="custom">🖼️ 自定义头像图片链接</option>
+                  </select>
+                </div>
+                {(draft.profile.avatarMode === 'custom' || (!draft.profile.avatarMode && draft.profile.avatarUrl)) && (
+                  <div className="field">
+                    <label className="field-label">自定义头像图片链接（支持 https:// 图床直链）</label>
+                    <input
+                      className="input"
+                      value={draft.profile.avatarUrl}
+                      onChange={(e) => updateField('profile', 'avatarUrl', e.target.value)}
+                      placeholder="https://..."
+                    />
+                  </div>
+                )}
+                <div className="field">
+                  <label className="field-label">置顶公告（留空则隐藏）</label>
+                  <input
+                    className="input"
+                    value={draft.profile.notice}
+                    onChange={(e) => updateField('profile', 'notice', e.target.value)}
+                    placeholder="可选：向访客展示一条置顶公告"
+                  />
+                </div>
+                <div className="field">
+                  <label className="field-label">个人标签（可选，逗号或空格分隔）</label>
+                  <input
+                    className="input"
+                    value={draft.profile.tags || ''}
+                    onChange={(e) => updateField('profile', 'tags', e.target.value)}
+                    placeholder="例如：VPS 折腾, 自托管, 开源, ACG"
+                  />
+                </div>
 
-            {/* Promo & Referral Links Helper (Section 8) */}
-            <div className="card">
-              <div className="card-header" style={{ marginBottom: 8 }}>
-                <span className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Link2 size={15} color="var(--accent)" /> 名片分享 · 推广链接
-                </span>
-              </div>
-              {(() => {
-                const botUsername = String(botInfo?.username || draft.botUsername || '')
-                  .trim()
-                  .replace(/^@/, '');
-                const appShortName = String(botInfo?.appShortName || '')
-                  .trim()
-                  .replace(/^\/+|\/+$/g, '');
-                if (!botUsername) {
-                  return (
-                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                      需要先配置 <code>BOT_USERNAME</code>。
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <span className="field-label" style={{ margin: 0 }}>社交与联系方式</span>
+                    <button className="btn btn-soft btn-sm" onClick={handleAddSocial}>
+                      <Plus size={13} /> 添加
+                    </button>
+                  </div>
+                  {(draft.profile.socials || []).map((soc, idx) => (
+                    <div
+                      key={soc.id || idx}
+                      style={{
+                        background: 'var(--bg-subtle)',
+                        borderRadius: 14,
+                        padding: 10,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+                        <input
+                          className="input"
+                          style={{ background: 'var(--bg-elevated)' }}
+                          value={soc.label}
+                          placeholder="名称"
+                          onChange={(e) => handleUpdateSocial(idx, 'label', e.target.value)}
+                        />
+                        <button className="icon-btn" onClick={() => handleRemoveSocial(idx)}>
+                          <Trash2 size={14} color="var(--red)" />
+                        </button>
+                      </div>
+                      <input
+                        className="input"
+                        style={{ background: 'var(--bg-elevated)', marginBottom: 6 }}
+                        value={soc.value}
+                        placeholder="展示文字"
+                        onChange={(e) => handleUpdateSocial(idx, 'value', e.target.value)}
+                      />
+                      <input
+                        className="input"
+                        style={{ background: 'var(--bg-elevated)' }}
+                        value={soc.url}
+                        placeholder="跳转 URL（留空则点击复制）"
+                        onChange={(e) => handleUpdateSocial(idx, 'url', e.target.value)}
+                      />
                     </div>
-                  );
-                }
-                const siteShareBase =
-                  String(shareUrl || '').trim() ||
-                  (typeof window !== 'undefined' ? `${window.location.origin}/` : '');
-                const cardShareLink = appShortName
-                  ? buildSourceLink(`https://t.me/${botUsername}/${appShortName}`, 'link', 'app')
-                  : buildSourceLink(siteShareBase, 'link', 'web');
-                const promoLinks = [
-                  {
-                    id: 'site',
-                    label: '放在个人小站的「联系我」按钮',
-                    url: buildSourceLink(`https://t.me/${botUsername}`, 'site', 'bot'),
-                  },
-                  {
-                    id: 'channel',
-                    label: '放在频道简介',
-                    url: buildSourceLink(`https://t.me/${botUsername}`, 'channel', 'bot'),
-                  },
-                  ...(cardShareLink
-                    ? [
-                        {
-                          id: 'card',
-                          label: '分享名片',
-                          url: cardShareLink,
-                        },
-                      ]
-                    : []),
-                ];
-                return (
-                  <>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      {promoLinks.map((item) => (
-                        <div key={item.id} className="promo-link-row">
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div className="promo-link-label">{item.label}</div>
-                            <div className="promo-link-url">{item.url}</div>
-                          </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Collapsible 0: Theme Palette & Bottom Dock Style */}
+              <div className="card update-fork-card">
+                <button
+                  type="button"
+                  className="update-collapse-head"
+                  aria-expanded={profilePanels.appearance}
+                  onClick={() => toggleProfilePanel('appearance')}
+                >
+                  <span className="update-collapse-title">
+                    <Palette size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span>主题配色与底栏风格</span>
+                    <span className="update-collapse-badge">
+                      {themeMeta.name} · {dockMeta.name}
+                    </span>
+                  </span>
+                  {profilePanels.appearance ? (
+                    <ChevronDown size={16} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={16} style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+
+                {profilePanels.appearance && (
+                  <div className="update-fork-body">
+                    <div className="field-label" style={{ marginBottom: 8 }}>
+                      面板配色主题（点击实时预览，自动适配日间 / 夜间模式，访客同步可见）
+                    </div>
+                    <div className="theme-preset-grid">
+                      {THEME_PRESETS.map((preset) => {
+                        const selected = themePreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`theme-preset-card ${selected ? 'selected' : ''}`}
+                            aria-pressed={selected}
+                            onClick={() => updateAppearance({ themePreset: preset.id })}
+                          >
+                            <span
+                              className="theme-swatch-dot"
+                              style={{
+                                background: `linear-gradient(145deg, ${preset.swatch} 55%, ${preset.swatchSoft} 100%)`,
+                              }}
+                            >
+                              {selected && <Check size={13} color="#fff" strokeWidth={2.6} />}
+                            </span>
+                            <span className="theme-preset-meta">
+                              <span className="theme-preset-name">{preset.name}</span>
+                              <span className="theme-preset-desc">{preset.desc}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="field-label" style={{ marginTop: 14, marginBottom: 8 }}>
+                      底部导航栏质感
+                    </div>
+                    <div className="dock-style-grid">
+                      {DOCK_STYLES.map((opt) => {
+                        const selected = dockStyle === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`dock-style-card ${selected ? 'selected' : ''}`}
+                            aria-pressed={selected}
+                            onClick={() => updateAppearance({ dockStyle: opt.id })}
+                          >
+                            <div className="dock-preview-stage" aria-hidden="true">
+                              <div className={`dock-preview-pill ${opt.id}`}>
+                                <span className="dock-preview-seg active" />
+                                <span className="dock-preview-seg" />
+                                <span className="dock-preview-seg" />
+                                <span className="dock-preview-seg" />
+                              </div>
+                            </div>
+                            <div>
+                              <div className="theme-preset-name">{opt.name}</div>
+                              <div className="theme-preset-desc">{opt.desc}</div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible 1: Ticket Stub Emblem Picker */}
+              <div className="card update-fork-card">
+                <button
+                  type="button"
+                  className="update-collapse-head"
+                  aria-expanded={profilePanels.emblem}
+                  onClick={() => toggleProfilePanel('emblem')}
+                >
+                  <span className="update-collapse-title">
+                    <Sparkles size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span>名片主徽章</span>
+                    <span className="update-collapse-badge">{emblemModeLabel}</span>
+                  </span>
+                  {profilePanels.emblem ? (
+                    <ChevronDown size={16} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={16} style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+
+                {profilePanels.emblem && (
+                  <div className="update-fork-body">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 12 }}>
+                      <div
+                        style={{
+                          width: 72,
+                          height: 72,
+                          borderRadius: 18,
+                          background: 'var(--bg-subtle)',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        <TicketEmblem emblem={emblem} size={60} />
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {[
+                          { id: 'builtin', label: '内置玫瑰' },
+                          { id: 'tg_sticker', label: 'TG 贴纸·表情' },
+                          { id: 'url', label: '图片链接' },
+                        ].map((mode) => (
+                          <button
+                            key={mode.id}
+                            type="button"
+                            className={`pill ${emblem.type === mode.id ? 'rose' : ''}`}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => updateEmblem({ type: mode.id })}
+                          >
+                            {mode.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {emblem.type === 'builtin' && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                        {[
+                          { id: 'owner', label: '玫瑰花瓣' },
+                          { id: 'bottle', label: '水晶药水瓶' },
+                          { id: 'crown', label: '星辰皇冠' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`sticker-cell ${emblem.variant === opt.id ? 'selected' : ''}`}
+                            onClick={() => updateEmblem({ type: 'builtin', variant: opt.id })}
+                          >
+                            <TicketEmblem emblem={{ type: 'builtin', variant: opt.id }} size={44} />
+                            <span style={{ fontSize: 11, marginTop: 4 }}>{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {emblem.type === 'url' && (
+                      <div className="field" style={{ marginBottom: 0 }}>
+                        <label className="field-label">透明底 PNG / WebP / GIF 图片链接</label>
+                        <input
+                          className="input"
+                          value={emblem.url || ''}
+                          onChange={(e) => updateEmblem({ type: 'url', url: e.target.value })}
+                          placeholder="https://example.com/badge.webp"
+                        />
+                      </div>
+                    )}
+
+                    {emblem.type === 'tg_sticker' && (
+                      <div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: 'var(--accent)',
+                            background: 'var(--accent-soft)',
+                            borderRadius: 12,
+                            padding: '8px 10px',
+                            marginBottom: 10,
+                            lineHeight: 1.5,
+                          }}
+                        >
+                          💡 <b>最快捷方式</b>：直接私聊机器人发 <code>/set</code>，再发任意一张贴纸、收藏的 TG 自定义表情或贴纸包链接即可秒设！也可在下方贴贴纸包链接挑选：
+                        </div>
+
+                        <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+                          <input
+                            className="input"
+                            value={packInput}
+                            onChange={(e) => setPackInput(e.target.value)}
+                            placeholder="粘贴 t.me/addstickers/... 或 addemoji/..."
+                          />
                           <button
                             type="button"
-                            className="btn btn-soft btn-sm"
+                            className="btn btn-soft"
                             style={{ flexShrink: 0 }}
-                            onClick={async () => {
-                              const ok = await copyText(item.url);
-                              onToast(ok ? `已复制「${item.label}」链接` : '复制失败');
-                            }}
+                            disabled={loadingPack}
+                            onClick={handleFetchStickerPack}
                           >
-                            <Copy size={12} /> 复制
+                            {loadingPack ? <RefreshCw size={14} className="spin" /> : '拉取'}
                           </button>
                         </div>
+
+                        {loadedPack?.stickers?.length > 0 && (
+                          <div style={{ marginBottom: 12 }}>
+                            <div className="field-label">
+                              「{loadedPack.title}」点击选用（支持静态 / 动态）
+                            </div>
+                            <div className="sticker-grid">
+                              {loadedPack.stickers.map((st) => (
+                                <button
+                                  key={st.fileId}
+                                  type="button"
+                                  className={`sticker-cell ${emblem.fileId === st.fileId ? 'selected' : ''}`}
+                                  onClick={() => handleSelectSticker(st)}
+                                >
+                                  <TgStickerMedia
+                                    fileId={st.thumbFileId || st.fileId}
+                                    format={st.thumbFileId ? 'webp' : st.format}
+                                    emoji={st.emoji}
+                                    size={42}
+                                    previewOnly
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {emblem.savedStickers?.length > 0 && (
+                          <div>
+                            <div className="field-label">我的收藏徽章库（点击切换）</div>
+                            <div className="sticker-grid">
+                              {emblem.savedStickers.map((st) => (
+                                <button
+                                  key={st.fileId}
+                                  type="button"
+                                  className={`sticker-cell ${emblem.fileId === st.fileId ? 'selected' : ''}`}
+                                  onClick={() => handleSelectSticker(st)}
+                                >
+                                  <TgStickerMedia
+                                    fileId={st.thumbFileId || st.fileId}
+                                    format={st.thumbFileId ? 'webp' : st.format}
+                                    emoji={st.emoji}
+                                    size={42}
+                                    previewOnly
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible 1b: Zero-Command Music Playlist */}
+              <div className="card update-fork-card">
+                <button
+                  type="button"
+                  className="update-collapse-head"
+                  aria-expanded={profilePanels.music}
+                  onClick={() => toggleProfilePanel('music')}
+                >
+                  <span className="update-collapse-title">
+                    <Music2 size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <span>我的歌单 / 最近在听</span>
+                    <span className="update-collapse-badge">{musicBadgeLabel}</span>
+                  </span>
+                  {profilePanels.music ? (
+                    <ChevronDown size={16} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={16} style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+
+                {profilePanels.music && (
+                  <div className="update-fork-body">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        marginBottom: 12,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>在名片页公开展示歌单</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.5 }}>
+                          未收录曲目或关闭时访客端自动隐藏；关闭不会删除已转发的歌。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={musicDraft.enabled !== false}
+                        className={`switch ${musicDraft.enabled !== false ? 'on' : ''}`}
+                        onClick={() => updateMusicField('enabled', !(musicDraft.enabled !== false))}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="field">
+                      <label className="field-label">歌单卡片标题（最多 24 字）</label>
+                      <input
+                        className="input"
+                        maxLength={24}
+                        value={musicDraft.title ?? '最近在听'}
+                        onChange={(e) => updateMusicField('title', e.target.value)}
+                        placeholder="留空默认显示「最近在听」"
+                      />
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--accent)',
+                        background: 'var(--accent-soft)',
+                        borderRadius: 12,
+                        padding: '8px 10px',
+                        marginBottom: 12,
+                        lineHeight: 1.55,
+                      }}
+                    >
+                      💡 <b>零指令添加</b>：把 Telegram 原生音频消息（含音乐频道 / 音乐 Bot 发来的歌）直接转发给机器人私聊即可自动收录（最多 20 首，支持一次多选转发）；仅识别原生音频（不含语音条与普通文件），回复/引用消息不会误收；来自公开频道的曲目会自动附带原帖链接。
+                    </div>
+
+                    {musicTrackList.length === 0 ? (
+                      <div className="empty-state" style={{ padding: '14px 8px', fontSize: 12 }}>
+                        还没有收录歌曲，直接转发一首音频给机器人即可自动出现在这里 🎵
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {musicTrackList.map((track, idx) => {
+                          const durText = formatTrackDuration(track.duration);
+                          return (
+                            <div key={track.id} className="settings-music-item">
+                              <div className="settings-music-head">
+                                <span className="nav-order-idx">{idx + 1}</span>
+                                <span className="settings-music-meta">
+                                  {durText ? `${durText}` : '音频'}
+                                  {track.sourceUrl ? (
+                                    <>
+                                      {' · '}
+                                      <button
+                                        type="button"
+                                        className="settings-music-src-link"
+                                        onClick={() => openExternalUrl(track.sourceUrl)}
+                                      >
+                                        {track.sourceTitle || '频道原帖'} <ExternalLink size={10} />
+                                      </button>
+                                    </>
+                                  ) : null}
+                                </span>
+                                <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    style={{ width: 28, height: 28 }}
+                                    disabled={idx === 0}
+                                    aria-label="上移"
+                                    onClick={() => handleMoveMusicTrack(idx, -1)}
+                                  >
+                                    <ArrowUp size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    style={{ width: 28, height: 28 }}
+                                    disabled={idx === musicTrackList.length - 1}
+                                    aria-label="下移"
+                                    onClick={() => handleMoveMusicTrack(idx, 1)}
+                                  >
+                                    <ArrowDown size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    style={{ width: 28, height: 28 }}
+                                    aria-label="删除曲目"
+                                    onClick={() => handleRemoveMusicTrack(idx)}
+                                  >
+                                    <Trash2 size={13} color="var(--red)" />
+                                  </button>
+                                </div>
+                              </div>
+                              <div style={{ display: 'grid', gridTemplateColumns: '1.25fr 1fr', gap: 6, marginTop: 6 }}>
+                                <input
+                                  className="input"
+                                  style={{ background: 'var(--bg-elevated)', padding: '7px 10px', fontSize: 12.5 }}
+                                  maxLength={80}
+                                  value={track.title || ''}
+                                  placeholder="歌名（留空默认「未命名音频」）"
+                                  onChange={(e) => handleUpdateMusicTrack(idx, 'title', e.target.value)}
+                                />
+                                <input
+                                  className="input"
+                                  style={{ background: 'var(--bg-elevated)', padding: '7px 10px', fontSize: 12.5 }}
+                                  maxLength={60}
+                                  value={track.performer || ''}
+                                  placeholder="歌手（可选）"
+                                  onChange={(e) => handleUpdateMusicTrack(idx, 'performer', e.target.value)}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible 2: Ticket Labels, Etiquette Card & Visibility Toggles */}
+              <div className="card update-fork-card">
+                <button
+                  type="button"
+                  className="update-collapse-head"
+                  aria-expanded={profilePanels.ticket}
+                  onClick={() => toggleProfilePanel('ticket')}
+                >
+                  <span className="update-collapse-title">
+                    <span>🎫 票根细节与展示开关</span>
+                    <span className="update-collapse-badge">
+                      {draft.profile.noteLines?.trim() ? draft.profile.noteTitle?.trim() || '来信礼仪' : '票根 / 署名'}
+                    </span>
+                  </span>
+                  {profilePanels.ticket ? (
+                    <ChevronDown size={16} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={16} style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+
+                {profilePanels.ticket && (
+                  <div className="update-fork-body">
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                      <div className="field">
+                        <label className="field-label">右侧票根顶部小标（留空隐藏）</label>
+                        <input
+                          className="input"
+                          value={draft.profile.ownerTag ?? ''}
+                          onChange={(e) => updateField('profile', 'ownerTag', e.target.value)}
+                          placeholder="例如：个人名片"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">右侧票根主头衔（留空隐藏）</label>
+                        <input
+                          className="input"
+                          value={draft.profile.badgeTitle ?? ''}
+                          onChange={(e) => updateField('profile', 'badgeTitle', e.target.value)}
+                          placeholder="例如：站长 · Owner"
+                        />
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label className="field-label">右侧票根副标（留空隐藏）</label>
+                      <input
+                        className="input"
+                        value={draft.profile.joinedText ?? ''}
+                        onChange={(e) => updateField('profile', 'joinedText', e.target.value)}
+                        placeholder="可选：留空则不显示，也可填写城市或个性短句"
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="field-label">下方说明卡标题（如「来信礼仪」「关于我」）</label>
+                      <input
+                        className="input"
+                        value={draft.profile.noteTitle ?? '来信礼仪'}
+                        onChange={(e) => updateField('profile', 'noteTitle', e.target.value)}
+                        placeholder="来信礼仪"
+                      />
+                    </div>
+                    <div className="field">
+                      <label className="field-label">下方说明卡内容（每行一条，全部留空则隐藏）</label>
+                      <textarea
+                        className="textarea"
+                        value={draft.profile.noteLines ?? ''}
+                        onChange={(e) => updateField('profile', 'noteLines', e.target.value)}
+                        placeholder="例如：初次私聊请直接说明来意，不用只发「在吗」"
+                      />
+                    </div>
+
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 12,
+                        borderTop: '1px solid var(--border)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>在名片上公开显示本月访客数</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.5 }}>
+                          只统计通过 Telegram 打开名片的访客，每人每月计一次，不含你自己。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(draft.profile.showVisitCounter)}
+                        className={`switch ${draft.profile.showVisitCounter ? 'on' : ''}`}
+                        onClick={() => updateField('profile', 'showVisitCounter', !draft.profile.showVisitCounter)}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 12,
+                        borderTop: '1px solid var(--border)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 12,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: 600 }}>在名片底部显示 RosePanel 署名</div>
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3, lineHeight: 1.5 }}>
+                            署名能帮助更多人发现 RosePanel，感谢你的支持 🌹
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={draft.profile.showPoweredBy !== false}
+                          className={`switch ${draft.profile.showPoweredBy !== false ? 'on' : ''}`}
+                          onClick={() => updateField('profile', 'showPoweredBy', !(draft.profile.showPoweredBy !== false))}
+                        >
+                          <span className="switch-knob" />
+                        </button>
+                      </div>
+
+                      {draft.profile.showPoweredBy !== false && (
+                        <div className="powered-by-preview">
+                          <span className="powered-by-preview-text">
+                            {BRAND_SIGNATURE} · <span className="card-powered-by-cta">想要同款？</span>
+                          </span>
+                          <span className="powered-by-preview-badge">访客可见</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible 3: 0ms Splash Screen Style */}
+              <div className="card update-fork-card">
+                <button
+                  type="button"
+                  className="update-collapse-head"
+                  aria-expanded={profilePanels.splash}
+                  onClick={() => toggleProfilePanel('splash')}
+                >
+                  <span className="update-collapse-title">
+                    <span>🪄 开屏加载页风格</span>
+                    <span className="update-collapse-badge">{splashStyleLabel}</span>
+                  </span>
+                  {profilePanels.splash ? (
+                    <ChevronDown size={16} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={16} style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+
+                {profilePanels.splash && (
+                  <div className="update-fork-body">
+                    <div className="row-desc wrap" style={{ marginBottom: 10 }}>
+                      新访客首次打开面板时 0ms 即显的开屏动画与提示语
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+                      {[
+                        { id: 'emblem', label: '✨ 徽章呼吸' },
+                        { id: 'emoji', label: '🌹 表情跳动' },
+                        { id: 'skeleton', label: '🪄 卡片骨架屏' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`pill ${splashStyle === opt.id ? 'rose' : ''}`}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => updateSplash({ style: opt.id })}
+                        >
+                          {opt.label}
+                        </button>
                       ))}
                     </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 10, lineHeight: 1.55 }}>
-                      也可以把 <code>src_</code> 后面换成任意英文渠道名，例如 <code>src_nodeseek</code>，来源统计里就会单独显示。
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      {splashStyle === 'emoji' && (
+                        <input
+                          className="input"
+                          style={{ width: 64, textAlign: 'center' }}
+                          value={draft.profile?.splash?.emoji ?? '🌹'}
+                          onChange={(e) => updateSplash({ emoji: e.target.value })}
+                          placeholder="🌹"
+                        />
+                      )}
+                      <input
+                        className="input"
+                        value={draft.profile?.splash?.text ?? '正在打开个人面板…'}
+                        onChange={(e) => updateSplash({ text: e.target.value })}
+                        placeholder="加载提示文案，如：正在打开个人面板…"
+                      />
                     </div>
-                  </>
-                );
-              })()}
-            </div>
-          </>
-        )}
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible 4: Navigation Order */}
+              <div className="card update-fork-card">
+                <button
+                  type="button"
+                  className="update-collapse-head"
+                  aria-expanded={profilePanels.nav}
+                  onClick={() => toggleProfilePanel('nav')}
+                >
+                  <span className="update-collapse-title">
+                    <span>🧭 导航顺序</span>
+                    <span className="update-collapse-badge">默认：{defaultNavLabel}</span>
+                  </span>
+                  {profilePanels.nav ? (
+                    <ChevronDown size={16} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={16} style={{ flexShrink: 0 }} />
+                  )}
+                </button>
+
+                {profilePanels.nav && (
+                  <div className="update-fork-body">
+                    <div className="row-desc wrap" style={{ marginBottom: 10 }}>
+                      第一个是打开面板时的默认页；访客看不到的页面会自动跳过
+                    </div>
+                    <div className="nav-order-list">
+                      {visibleOrder.map((id, idx) => {
+                        const info = navMeta[id] || { label: id, note: '' };
+                        return (
+                          <div className="nav-order-row" key={id}>
+                            <div className="nav-order-left">
+                              <span className="nav-order-idx">{idx + 1}</span>
+                              <span className="nav-order-label">{info.label}</span>
+                              {idx === 0 && (
+                                <span className="pill rose" style={{ padding: '2px 7px', fontSize: 10 }}>
+                                  默认页
+                                </span>
+                              )}
+                              {info.note && (
+                                <span className="pill" style={{ padding: '2px 7px', fontSize: 10 }}>
+                                  {info.note}
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                disabled={idx === 0}
+                                title="上移"
+                                aria-label={`上移 ${info.label}`}
+                                onClick={() => moveNavItem(idx, -1)}
+                              >
+                                <ArrowUp size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                disabled={idx === visibleOrder.length - 1}
+                                title="下移"
+                                aria-label={`下移 ${info.label}`}
+                                onClick={() => moveNavItem(idx, 1)}
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
 
         {/* Section 2: Sites (Public & Private Bookmarks + Reorder) */}
         {section === 'sites' && (
@@ -1939,7 +2383,9 @@ export default function SettingsDrawer({
               </div>
 
               {(draft.pmBot.verificationMode === 'sticker_quiz' ||
-                (draft.pmBot.stickerChallenges || []).length > 0) && (
+                (draft.pmBot.verificationMode === 'turnstile' &&
+                  !draft.pmBot.turnstileReady &&
+                  (draft.pmBot.stickerChallenges || []).length > 0)) && (
                 <div
                   style={{
                     background: 'var(--bg-subtle)',
@@ -2154,68 +2600,106 @@ export default function SettingsDrawer({
               )}
 
               {draft.pmBot.verificationMode !== 'off' && (
-                <div className="field" style={{ marginBottom: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
-                    <label className="field-label" style={{ margin: 0 }}>
-                      验证通过免重复验证天数（1–3650 天）
-                    </label>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      {[7, 30, 90, 365].map((d) => (
-                        <button
-                          key={d}
-                          type="button"
-                          className={`pill ${Number(draft.pmBot.verifiedDays ?? 30) === d ? 'rose' : ''}`}
-                          style={{ cursor: 'pointer', fontSize: 10, padding: '2px 7px' }}
-                          onClick={() => updateField('pmBot', 'verifiedDays', d)}
-                        >
-                          {d}天
-                        </button>
-                      ))}
+                <div style={{ marginTop: 8, marginBottom: 4 }}>
+                  <button
+                    type="button"
+                    className="update-collapse-head"
+                    aria-expanded={modesAdvancedOpen}
+                    onClick={() => {
+                      haptic('light');
+                      setModesAdvancedOpen((v) => !v);
+                    }}
+                  >
+                    <span className="update-collapse-title">
+                      <span>⚙️ 高级验证参数</span>
+                      <span className="update-collapse-badge">
+                        免验 {draft.pmBot.verifiedDays || 30}天
+                        {draft.pmBot.verificationMode !== 'turnstile'
+                          ? ` · 容错 ${draft.pmBot.maxVerifyFailures || 2}次`
+                          : ''}
+                      </span>
+                    </span>
+                    {modesAdvancedOpen ? (
+                      <ChevronDown size={15} style={{ flexShrink: 0 }} />
+                    ) : (
+                      <ChevronRight size={15} style={{ flexShrink: 0 }} />
+                    )}
+                  </button>
+
+                  {modesAdvancedOpen && (
+                    <div
+                      style={{
+                        background: 'var(--bg-subtle)',
+                        borderRadius: 14,
+                        padding: 10,
+                        marginTop: 8,
+                      }}
+                    >
+                      <div className="field" style={{ marginBottom: 10 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+                          <label className="field-label" style={{ margin: 0 }}>
+                            验证通过免重复验证天数（1–3650 天）
+                          </label>
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            {[7, 30, 90, 365].map((d) => (
+                              <button
+                                key={d}
+                                type="button"
+                                className={`pill ${Number(draft.pmBot.verifiedDays ?? 30) === d ? 'rose' : ''}`}
+                                style={{ cursor: 'pointer', fontSize: 10, padding: '2px 7px' }}
+                                onClick={() => updateField('pmBot', 'verifiedDays', d)}
+                              >
+                                {d}天
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <input
+                          className="input"
+                          type="number"
+                          min="1"
+                          max="3650"
+                          value={draft.pmBot.verifiedDays ?? 30}
+                          onChange={(e) =>
+                            updateField('pmBot', 'verifiedDays', e.target.value === '' ? '' : Number(e.target.value))
+                          }
+                        />
+                      </div>
+
+                      {draft.pmBot.verificationMode !== 'turnstile' && (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                          <div className="field" style={{ marginBottom: 0 }}>
+                            <label className="field-label">最多容错次数</label>
+                            <input
+                              className="input"
+                              type="number"
+                              min="1"
+                              max="5"
+                              value={draft.pmBot.maxVerifyFailures ?? 2}
+                              onChange={(e) => updateField('pmBot', 'maxVerifyFailures', Number(e.target.value))}
+                            />
+                          </div>
+                          <div className="field" style={{ marginBottom: 0 }}>
+                            <label className="field-label">失败冷却（分钟）</label>
+                            <input
+                              className="input"
+                              type="number"
+                              min="1"
+                              max="1440"
+                              value={draft.pmBot.cooldownMinutes ?? 10}
+                              onChange={(e) => updateField('pmBot', 'cooldownMinutes', Number(e.target.value))}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                  <input
-                    className="input"
-                    type="number"
-                    min="1"
-                    max="3650"
-                    value={draft.pmBot.verifiedDays ?? 30}
-                    onChange={(e) =>
-                      updateField('pmBot', 'verifiedDays', e.target.value === '' ? '' : Number(e.target.value))
-                    }
-                  />
+                  )}
                 </div>
               )}
 
-              {draft.pmBot.verificationMode !== 'off' && draft.pmBot.verificationMode !== 'turnstile' && (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 8 }}>
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label className="field-label">最多容错次数</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min="1"
-                      max="5"
-                      value={draft.pmBot.maxVerifyFailures ?? 2}
-                      onChange={(e) => updateField('pmBot', 'maxVerifyFailures', Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="field" style={{ marginBottom: 0 }}>
-                    <label className="field-label">失败冷却（分钟）</label>
-                    <input
-                      className="input"
-                      type="number"
-                      min="1"
-                      max="1440"
-                      value={draft.pmBot.cooldownMinutes ?? 10}
-                      onChange={(e) => updateField('pmBot', 'cooldownMinutes', Number(e.target.value))}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* 4-Layer Anti-Spam Shield Toggles */}
+              {/* 5-Layer Anti-Spam Shield Toggles */}
               <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-                <div className="field-label" style={{ marginBottom: 6 }}>🛡️ 四层智能反广告护盾</div>
+                <div className="field-label" style={{ marginBottom: 6 }}>🛡️ 五层智能反广告护盾</div>
 
                 <div className="list-row">
                   <div className="row-main">
@@ -2250,12 +2734,21 @@ export default function SettingsDrawer({
                 <div className="list-row">
                   <div className="row-main">
                     <div className="row-title" style={{ fontSize: 13 }}>高危广告自动升级 CF Turnstile</div>
-                    <div className="row-desc wrap">检测到转发、外链、首条图片、零宽混淆或广告昵称自动拉高验证等级</div>
+                    <div className="row-desc wrap">
+                      {draft.pmBot.turnstileReady
+                        ? '检测到转发、外链、首条图片、零宽混淆或广告昵称自动拉高验证等级'
+                        : '需先在 Cloudflare 环境变量配置 TURNSTILE_SITE_KEY 与 TURNSTILE_SECRET 后生效'}
+                    </div>
                   </div>
                   <button
                     type="button"
-                    className={`switch ${draft.pmBot.smartEscalation !== false ? 'on' : ''}`}
-                    onClick={() => updateField('pmBot', 'smartEscalation', draft.pmBot.smartEscalation === false)}
+                    disabled={!draft.pmBot.turnstileReady}
+                    className={`switch ${draft.pmBot.turnstileReady && draft.pmBot.smartEscalation !== false ? 'on' : ''}`}
+                    style={!draft.pmBot.turnstileReady ? { opacity: 0.45, cursor: 'not-allowed' } : undefined}
+                    onClick={() => {
+                      if (!draft.pmBot.turnstileReady) return;
+                      updateField('pmBot', 'smartEscalation', draft.pmBot.smartEscalation === false);
+                    }}
                   >
                     <span className="switch-knob" />
                   </button>
@@ -2388,9 +2881,24 @@ export default function SettingsDrawer({
                 })()}
 
                 <div className="field" style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-                  <label className="field-label" style={{ marginBottom: 8 }}>
-                    广告屏蔽关键词（自动去零宽/全角/同形字混淆）
-                  </label>
+                  <div className="kw-field-head">
+                    <label className="field-label" style={{ marginBottom: 0 }}>
+                      广告屏蔽关键词（自动去零宽/全角/同形字混淆）
+                    </label>
+                    {Boolean((draft.pmBot.blockedKeywords || '').trim()) && (
+                      <button
+                        type="button"
+                        className="kw-preset-group-add remove"
+                        onClick={() => {
+                          updateField('pmBot', 'blockedKeywords', '');
+                          haptic('light');
+                          onToast('已清空屏蔽关键词（记得点击保存生效）');
+                        }}
+                      >
+                        清空全部
+                      </button>
+                    )}
+                  </div>
 
                   <div className="kw-preset-box">
                     {KEYWORD_PRESET_GROUPS.map((group) => {
@@ -2402,9 +2910,17 @@ export default function SettingsDrawer({
                             <span className="kw-preset-group-label">{group.label}</span>
                             <button
                               type="button"
-                              className="kw-preset-group-add"
-                              disabled={allAdded}
+                              className={`kw-preset-group-add ${allAdded ? 'remove' : ''}`}
                               onClick={() => {
+                                if (allAdded) {
+                                  const res = removeBlockedKeywordGroup(rawKw, group.keywords);
+                                  updateField('pmBot', 'blockedKeywords', res.value);
+                                  haptic('light');
+                                  if (res.removedCount > 0) {
+                                    onToast(`已移除「${group.label}」${res.removedCount} 个词`);
+                                  }
+                                  return;
+                                }
                                 const res = addBlockedKeywordGroup(rawKw, group.keywords, BLOCKED_KEYWORD_MAX_LENGTH);
                                 updateField('pmBot', 'blockedKeywords', res.value);
                                 haptic('light');
@@ -2415,7 +2931,7 @@ export default function SettingsDrawer({
                                 }
                               }}
                             >
-                              {allAdded ? '已全添加' : '+ 整组添加'}
+                              {allAdded ? '移除整组' : '+ 整组添加'}
                             </button>
                           </div>
                           <div className="kw-preset-pills">
@@ -2498,85 +3014,111 @@ export default function SettingsDrawer({
                 </button>
               </div>
 
-              <div className="field" style={{ marginTop: 10 }}>
-                <label className="field-label">可选：/start 欢迎配图链接（https:// 图床直链，留空不发图）</label>
-                <input
-                  className="input"
-                  value={draft.pmBot.welcomeImageUrl || ''}
-                  onChange={(e) => updateField('pmBot', 'welcomeImageUrl', e.target.value)}
-                  placeholder="https://example.com/welcome.jpg"
-                />
-                <div className="row-desc wrap" style={{ marginTop: 5 }}>
-                  💡 小贴士：若还想在陌生人未按「开始」前的介绍框顶部展示固定封面图，在 <code>@BotFather</code> → <code>Edit Bot</code> → <code>Edit Description Picture</code> 上传一张图片即可永久显示。
-                </div>
-              </div>
-
-              <div className="list-row" style={{ marginTop: 6, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-                <div className="row-main">
-                  <div className="row-title" style={{ fontSize: 13 }}>点 /start 时展示欢迎引导语</div>
-                  <div className="row-desc wrap">
-                    陌生人点「开始」会立即弹出人机验证（开启本项时验证题上方会附带你的欢迎语；关闭则直接弹出纯净验证题）
-                  </div>
-                </div>
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
                 <button
                   type="button"
-                  className={`switch ${draft.pmBot.enableStartWelcome !== false ? 'on' : ''}`}
-                  onClick={() => updateField('pmBot', 'enableStartWelcome', draft.pmBot.enableStartWelcome === false)}
+                  className="update-collapse-head"
+                  aria-expanded={welcomeAdvancedOpen}
+                  onClick={() => {
+                    haptic('light');
+                    setWelcomeAdvancedOpen((v) => !v);
+                  }}
                 >
-                  <span className="switch-knob" />
+                  <span className="update-collapse-title">
+                    <span>⚙️ 更多欢迎配图与入口开关</span>
+                    <span className="update-collapse-badge">配图 / 左下角按钮 / 资料卡头像</span>
+                  </span>
+                  {welcomeAdvancedOpen ? (
+                    <ChevronDown size={15} style={{ flexShrink: 0 }} />
+                  ) : (
+                    <ChevronRight size={15} style={{ flexShrink: 0 }} />
+                  )}
                 </button>
-              </div>
 
-              <div className="list-row">
-                <div className="row-main">
-                  <div className="row-title" style={{ fontSize: 13 }}>验证通过后附带「查看个人面板」按钮</div>
-                  <div className="row-desc wrap">
-                    验证通过提示「现在可以打字给主人发消息了」下方是否附带个人面板入口按钮（纯私聊党可关闭）
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={`switch ${draft.pmBot.showPanelButtonInWelcome !== false ? 'on' : ''}`}
-                  onClick={() =>
-                    updateField('pmBot', 'showPanelButtonInWelcome', draft.pmBot.showPanelButtonInWelcome === false)
-                  }
-                >
-                  <span className="switch-knob" />
-                </button>
-              </div>
+                {welcomeAdvancedOpen && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="field">
+                      <label className="field-label">可选：/start 欢迎配图链接（https:// 图床直链，留空不发图）</label>
+                      <input
+                        className="input"
+                        value={draft.pmBot.welcomeImageUrl || ''}
+                        onChange={(e) => updateField('pmBot', 'welcomeImageUrl', e.target.value)}
+                        placeholder="https://example.com/welcome.jpg"
+                      />
+                      <div className="row-desc wrap" style={{ marginTop: 5 }}>
+                        💡 小贴士：若还想在陌生人未按「开始」前的介绍框顶部展示固定封面图，在 <code>@BotFather</code> → <code>Edit Bot</code> → <code>Edit Description Picture</code> 上传一张图片即可永久显示。
+                      </div>
+                    </div>
 
-              <div className="list-row">
-                <div className="row-main">
-                  <div className="row-title" style={{ fontSize: 13 }}>聊天框左下角显示「个人面板」按钮</div>
-                  <div className="row-desc wrap">
-                    关闭并保存后，左下角将恢复为普通命令菜单（隐藏面板入口；站长随时发 /panel 仍可打开面板后台）
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className={`switch ${draft.pmBot.showChatMenuButton !== false ? 'on' : ''}`}
-                  onClick={() =>
-                    updateField('pmBot', 'showChatMenuButton', draft.pmBot.showChatMenuButton === false)
-                  }
-                >
-                  <span className="switch-knob" />
-                </button>
-              </div>
+                    <div className="list-row" style={{ marginTop: 6, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+                      <div className="row-main">
+                        <div className="row-title" style={{ fontSize: 13 }}>点 /start 时展示欢迎引导语</div>
+                        <div className="row-desc wrap">
+                          陌生人点「开始」会立即弹出人机验证（开启本项时验证题上方会附带你的欢迎语；关闭则直接弹出纯净验证题）
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch ${draft.pmBot.enableStartWelcome !== false ? 'on' : ''}`}
+                        onClick={() => updateField('pmBot', 'enableStartWelcome', draft.pmBot.enableStartWelcome === false)}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
 
-              <div className="list-row">
-                <div className="row-main">
-                  <div className="row-title" style={{ fontSize: 13 }}>话题访客资料卡附带对方头像</div>
-                  <div className="row-desc wrap">
-                    开启后，新建话题及 /info 资料卡将附带访客 TG 头像大图（点击卡片昵称亦可直达资料页）
+                    <div className="list-row">
+                      <div className="row-main">
+                        <div className="row-title" style={{ fontSize: 13 }}>验证通过后附带「查看个人面板」按钮</div>
+                        <div className="row-desc wrap">
+                          验证通过提示「现在可以打字给主人发消息了」下方是否附带个人面板入口按钮（纯私聊党可关闭）
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch ${draft.pmBot.showPanelButtonInWelcome !== false ? 'on' : ''}`}
+                        onClick={() =>
+                          updateField('pmBot', 'showPanelButtonInWelcome', draft.pmBot.showPanelButtonInWelcome === false)
+                        }
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="list-row">
+                      <div className="row-main">
+                        <div className="row-title" style={{ fontSize: 13 }}>聊天框左下角显示「个人面板」按钮</div>
+                        <div className="row-desc wrap">
+                          关闭并保存后，左下角将恢复为普通命令菜单（隐藏面板入口；站长随时发 /panel 仍可打开面板后台）
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch ${draft.pmBot.showChatMenuButton !== false ? 'on' : ''}`}
+                        onClick={() =>
+                          updateField('pmBot', 'showChatMenuButton', draft.pmBot.showChatMenuButton === false)
+                        }
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
+
+                    <div className="list-row">
+                      <div className="row-main">
+                        <div className="row-title" style={{ fontSize: 13 }}>话题访客资料卡附带对方头像</div>
+                        <div className="row-desc wrap">
+                          开启后，新建话题及 /info 资料卡将附带访客 TG 头像大图（点击卡片昵称亦可直达资料页）
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch ${draft.pmBot.showVisitorAvatarInCard ? 'on' : ''}`}
+                        onClick={() => updateField('pmBot', 'showVisitorAvatarInCard', !draft.pmBot.showVisitorAvatarInCard)}
+                      >
+                        <span className="switch-knob" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  className={`switch ${draft.pmBot.showVisitorAvatarInCard ? 'on' : ''}`}
-                  onClick={() => updateField('pmBot', 'showVisitorAvatarInCard', !draft.pmBot.showVisitorAvatarInCard)}
-                >
-                  <span className="switch-knob" />
-                </button>
+                )}
               </div>
             </div>
 
@@ -3093,6 +3635,43 @@ export default function SettingsDrawer({
                     {migrationFeedback.text}
                   </div>
                 )}
+
+                {storageStatus.d1Bound && (
+                  <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                    <label className="field-label" style={{ marginBottom: 6 }}>
+                      聊天记录保留时长（D1 自动清理）
+                    </label>
+                    <div className="chip-row" style={{ marginBottom: 6 }}>
+                      {[
+                        { days: 0, label: '永久保留' },
+                        { days: 365, label: '保留 1 年' },
+                        { days: 180, label: '保留 6 个月' },
+                      ].map((opt) => {
+                        const active = Number(draft.pmBot?.chatRetentionDays || 0) === opt.days;
+                        return (
+                          <button
+                            key={opt.days}
+                            type="button"
+                            className={`chip ${active ? 'active' : ''}`}
+                            onClick={() => {
+                              haptic('light');
+                              updateField('pmBot', 'chatRetentionDays', opt.days);
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="row-desc wrap" style={{ lineHeight: 1.5 }}>
+                      {Number(draft.pmBot?.chatRetentionDays || 0) > 0
+                        ? `每日定时任务将分批清理超过 ${
+                            Number(draft.pmBot?.chatRetentionDays) === 365 ? '1 年' : '6 个月'
+                          } 的 D1 聊天消息与对应链接（单次最多约 2,500 条，历史消息较多时会在几天内自动清完；0 KV 写入，KV 旧备份不删）。若同账号多实例共用 rose-panel-bot 库，请先为各实例配置独立的 database_name。`
+                        : '默认永久保留全部 D1 聊天记录（KV 旧备份始终不删除）；修改后记得点击下方「保存全部设置」。'}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="card update-fork-card">
@@ -3231,41 +3810,47 @@ export default function SettingsDrawer({
           );
         })()}
 
-        {(section !== 'update' || isDirty) && (
-          <button className="btn btn-primary btn-block" disabled={saving} onClick={handleSave}>
-            <Check size={16} /> {saving ? '保存中…' : '保存全部设置'}
-          </button>
-        )}
+        {section === 'update' ? (
+          <>
+            <StarSupportBanner onDismiss={null} />
 
-        {(section === 'update' || !hideStarStrip) && (
-          <StarSupportBanner
-            onDismiss={
-              section === 'update'
-                ? null
-                : () => {
-                    try {
-                      localStorage.setItem(HIDE_STAR_STRIP_STORAGE_KEY, '1');
-                    } catch {
-                      // Ignore storage errors
-                    }
-                    setHideStarStrip(true);
-                  }
-            }
-          />
+            <div style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm btn-block"
+                onClick={() => {
+                  haptic('light');
+                  openExternalUrl(FEEDBACK_URL);
+                }}
+              >
+                💬 意见反馈
+              </button>
+            </div>
+          </>
+        ) : (
+          <div style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm btn-block"
+              onClick={() => {
+                haptic('light');
+                settingsBodyRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
+              }}
+            >
+              <ArrowUp size={14} /> 回到顶部
+            </button>
+          </div>
         )}
-
-        <div style={{ marginTop: 10 }}>
-          <button
-            type="button"
-            className="btn btn-subtle btn-sm btn-block"
-            onClick={() => {
-              haptic('light');
-              openExternalUrl(FEEDBACK_URL);
-            }}
-          >
-            💬 意见反馈
-          </button>
         </div>
+
+        {(section !== 'update' || isDirty) && (
+          <div className="settings-sheet-footer">
+            <button className="btn btn-primary btn-block" disabled={saving} onClick={handleSave}>
+              <Check size={16} />{' '}
+              {saving ? '保存中…' : isDirty ? '保存全部设置（有未保存更改）' : '保存全部设置'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
