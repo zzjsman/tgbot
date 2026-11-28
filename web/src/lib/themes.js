@@ -1,9 +1,12 @@
+import { CUSTOM_THEME_PRESETS } from './custom-themes.js';
+
 // Shared Theme Presets & Bottom Dock Styles catalog (used by both Cloudflare Worker & React Mini App)
 
 export const DEFAULT_THEME_PRESET = 'rose';
 export const DEFAULT_DOCK_STYLE = 'solid';
 
 export const THEME_PRESETS = [
+  ...CUSTOM_THEME_PRESETS,
   {
     id: 'rose',
     name: '玫瑰瓷',

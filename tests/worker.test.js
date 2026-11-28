@@ -9056,7 +9056,7 @@ describe('Theme presets & frosted glass dock style', () => {
   it('validates themePreset and dockStyle whitelists, preserves legacy defaults, and exposes them in public config', async () => {
     expect(DEFAULT_THEME_PRESET).toBe('rose');
     expect(DEFAULT_DOCK_STYLE).toBe('solid');
-    expect(THEME_PRESET_IDS).toEqual(['rose', 'ocean', 'matcha', 'lavender', 'mono']);
+    expect(THEME_PRESET_IDS).toEqual(['fintech', 'rose', 'ocean', 'matcha', 'lavender', 'mono']);
     expect(DOCK_STYLE_IDS).toEqual(['solid', 'glass']);
 
     expect(normalizeThemePreset('OCEAN')).toBe('ocean');
@@ -9110,6 +9110,15 @@ describe('Theme presets & frosted glass dock style', () => {
     const sanitized = await loadPanelConfig(env);
     expect(sanitized.ui.themePreset).toBe('rose');
     expect(sanitized.ui.dockStyle).toBe('solid');
+  });
+
+  it('persists the fork fintech theme through server sanitization', async () => {
+    const env = { TOPIC_MAP: createMemoryKV() };
+    await savePanelConfig(env, { ui: { themePreset: 'fintech', dockStyle: 'solid' } });
+    const config = await loadPanelConfig(env);
+    expect(sanitizePublicConfig(config, env, false).ui.themePreset).toBe('fintech');
+    expect(getThemeChromeBg('light', 'fintech')).toBe('#eef3f8');
+    expect(getThemeChromeBg('dark', 'fintech')).toBe('#091321');
   });
 
   it('injects active themePreset, dockStyle, and matching theme-color into 0ms splash HTML', async () => {

@@ -1,0 +1,117 @@
+/* Fork-owned theme. All rules are scoped: upstream palettes remain untouched. */
+[data-palette='fintech'] {
+  --bg: #eef3f8;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #e7eef5;
+  --bg-ticket: linear-gradient(125deg, #ffffff, #edf7f5);
+  --text: #14283e;
+  --text-secondary: #496078;
+  --text-muted: #61758a;
+  --accent: #087f72;
+  --accent-strong: #06685d;
+  --accent-grad-from: #159681;
+  --accent-soft: #e1f4ef;
+  --accent-soft-hover: #cdece4;
+  --accent-rgb: 8, 127, 114;
+  --shadow-rgb: 17, 38, 62;
+  --on-accent: #ffffff;
+  --on-accent-rgb: 255, 255, 255;
+  --accent-line: rgba(8, 127, 114, .24);
+  --border: rgba(35, 65, 96, .15);
+  --shadow: 0 3px 12px rgba(17, 38, 62, .045);
+  --shadow-dock: 0 8px 28px rgba(17, 38, 62, .13);
+  --dock-bg: rgba(255, 255, 255, .97);
+  --dock-glass-bg: rgba(238, 243, 248, .88);
+  --dock-glass-border: rgba(35, 65, 96, .2);
+  --dock-glass-item-halo: none;
+  --dock-glass-icon-halo: none;
+  --dock-glass-active-bg: #dcefe9;
+  --green: #087f55;
+  --green-soft: #def3e9;
+  --amber: #92600c;
+  --amber-soft: #fff1d9;
+  --red: #bd3349;
+  --red-soft: #fce8ed;
+  --radius-card: 16px;
+  --radius-sm: 10px;
+}
+[data-palette='fintech'][data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #091321;
+  --bg-elevated: #111f31;
+  --bg-subtle: #192c41;
+  --bg-ticket: linear-gradient(125deg, #152b40, #102a30);
+  --text: #edf4fc;
+  --text-secondary: #b1c3d7;
+  --text-muted: #8fa6bf;
+  --accent: #5de0bd;
+  --accent-strong: #8aecd1;
+  --accent-grad-from: #4ecbb2;
+  --accent-soft: rgba(93, 224, 189, .12);
+  --accent-soft-hover: rgba(93, 224, 189, .20);
+  --accent-rgb: 93, 224, 189;
+  --shadow-rgb: 0, 0, 0;
+  --on-accent: #09251f;
+  --on-accent-rgb: 9, 37, 31;
+  --accent-line: rgba(93, 224, 189, .26);
+  --border: rgba(157, 187, 218, .18);
+  --shadow: 0 4px 18px rgba(0, 0, 0, .16);
+  --shadow-dock: 0 10px 30px rgba(0, 0, 0, .35);
+  --dock-bg: rgba(17, 31, 49, .97);
+  --dock-glass-bg: rgba(17, 31, 49, .87);
+  --dock-glass-border: rgba(157, 187, 218, .24);
+  --dock-glass-active-bg: rgba(93, 224, 189, .16);
+  --green: #5de0a4;
+  --green-soft: rgba(93, 224, 164, .12);
+  --amber: #f4c36e;
+  --amber-soft: rgba(244, 195, 110, .12);
+  --red: #ff8ca3;
+  --red-soft: rgba(255, 140, 163, .12);
+}
+[data-palette='fintech'][data-theme='light'] { color-scheme: light; }
+[data-palette='fintech'] .top-bar {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 16px;
+  margin-bottom: 18px;
+}
+[data-palette='fintech'] .top-title { letter-spacing: -.025em; font-weight: 750; }
+[data-palette='fintech'] .card-title { color: var(--text); font-weight: 650; }
+[data-palette='fintech'] .ticket-card { border-top: 3px solid var(--accent); }
+[data-palette='fintech'] .ticket-right {
+  border-left: 1px solid var(--border);
+  background: var(--accent-soft);
+}
+[data-palette='fintech'] .ticket-right::before,
+[data-palette='fintech'] .ticket-right::after { display: none; }
+[data-palette='fintech'] :is(.ticket-big-num, .metric-val, .stat-action-num, .admin-todo-num, .visitor-insight-val) {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.035em;
+  font-feature-settings: 'tnum';
+}
+[data-palette='fintech'] :is(.metric-box, .stat-action-card, .admin-todo-item) {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+[data-palette='fintech'] .metric-box { padding: 12px 10px; }
+[data-palette='fintech'] .metric-top { font-size: 12px; }
+[data-palette='fintech'] :is(.btn, .icon-btn, .input, .textarea, .row-icon-box) { border-radius: 10px; }
+[data-palette='fintech'] .btn { min-height: 40px; }
+[data-palette='fintech'] .btn-primary { background: var(--accent); color: var(--on-accent); box-shadow: none; }
+[data-palette='fintech'] :is(.input, .textarea) { background: var(--bg-elevated); font-size: 16px; }
+[data-palette='fintech'] .field-label { font-size: 14px; }
+[data-palette='fintech'] :is(button, a, input, textarea, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+[data-palette='fintech'] .bottom-dock { border-radius: 18px; }
+[data-palette='fintech'] .dock-item { border-radius: 12px; }
+[data-palette='fintech'] .sheet-panel { border-radius: 20px 20px 0 0; border: 1px solid var(--border); }
+[data-palette='fintech'] :is(.settings-sheet-head, .settings-sheet-footer) { background: var(--bg-elevated); }
+[data-palette='fintech'] .progress-track { height: 5px; }
+@media (prefers-reduced-motion: reduce) {
+  [data-palette='fintech'] *, [data-palette='fintech'] *::before, [data-palette='fintech'] *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
